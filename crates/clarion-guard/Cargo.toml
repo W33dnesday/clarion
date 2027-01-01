@@ -1,0 +1,14 @@
+[package]
+name = "clarion-guard"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+clarion-schema.workspace = true
+serde.workspace = true
+toml.workspace = true
+sha2.workspace = true
+hex.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

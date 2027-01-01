@@ -1,0 +1,24 @@
+schema_version = 1
+mode = "strict"
+
+[manifests]
+cargo_toml_sha256 = "214d30a6331ee5eaffbd797e6c958ec6d1727fdbd0eec103a450deb9a15b1f6e"
+cargo_lock_sha256 = "d19542d570cae4c580455efbd0f827d2ae00e2b21c4f10700e75c4c39b4200a2"
+cargo_config_sha256 = "none"
+rust_toolchain_sha256 = "none"
+
+[approved_build_scripts]
+
+[approved_proc_macros."clarion-marks@0.0.0"]
+crate_sha256 = "6adb0b0005820619535ef8b52ba8aa24b792c5bb16dd42405f6d402237780136"
+trusted_internal = true
+audit_post_expansion = false
+
+[approved_proc_macros."mystery_derive@0.1.0"]
+crate_sha256 = "d840c426e57110ad5121b62c440bd34f559a672022053eca23df6d137f04b769"
+trusted_internal = false
+audit_post_expansion = true
+
+[approved_path_deps]
+clarion-marks = "../../crates/clarion-marks"
+mystery_derive = "../mystery_derive"

@@ -1,0 +1,13 @@
+schema_version = 1
+
+[locks.read_config_v1]
+def_path = "demo_audit::clean::read_config"
+canonical_hir_sha256 = "2cbf1f51c1070ee83a49b4cb6c8b2ca340ceb8d5393c32c64faf8324e0e283c7"
+declared_effects = ["Fs"]
+signature_preview = "fn read_config(&str) -> std::result::Result<std::string::String, std::io::Error>"
+
+[locks.safe_add_v1]
+def_path = "demo_audit::clean::safe_add"
+canonical_hir_sha256 = "f6a0e76504659e77fbc7e099fc21ca14f3c555024185e33dfa3ec8b78cc41323"
+declared_effects = []
+signature_preview = "fn safe_add(u32, u32) -> std::option::Option<u32>"

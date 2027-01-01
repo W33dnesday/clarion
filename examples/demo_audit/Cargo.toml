@@ -1,0 +1,8 @@
+[package]
+name = "demo_audit"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+clarion-marks = { path = "../../crates/clarion-marks" }
+mystery_derive = { path = "../mystery_derive" }

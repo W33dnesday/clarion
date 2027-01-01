@@ -1,0 +1,12 @@
+[package]
+name = "clarion-caps"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+clarion-schema.workspace = true
+serde.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

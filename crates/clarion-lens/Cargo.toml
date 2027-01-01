@@ -1,0 +1,8 @@
+[package]
+name = "clarion-lens"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+clarion-schema.workspace = true
+ra_ap_syntax.workspace = true

@@ -1,0 +1,16 @@
+[package]
+name = "clarion-driver"
+version.workspace = true
+edition.workspace = true
+
+[package.metadata.rust-analyzer]
+rustc_private = true
+
+[dependencies]
+clarion-schema.workspace = true
+clarion-caps.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+sha2.workspace = true
+hex.workspace = true

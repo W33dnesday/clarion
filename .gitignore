@@ -1,0 +1,11 @@
+# Cargo build artifacts
+/target/
+**/target/
+
+# Editor / OS clutter
+.DS_Store
+*.swp
+*.swo
+*~
+.idea/
+.vscode/

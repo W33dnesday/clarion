@@ -1,0 +1,33 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/clarion-schema",
+    "crates/clarion-marks",
+    "crates/clarion-caps",
+    "crates/clarion-guard",
+    "crates/clarion-driver",
+    "crates/clarion-lens",
+    "crates/clarion-cli",
+]
+exclude = [
+    "examples/demo_audit",
+    "examples/mystery_derive",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+clarion-schema = { path = "crates/clarion-schema" }
+clarion-caps = { path = "crates/clarion-caps" }
+clarion-guard = { path = "crates/clarion-guard" }
+clarion-lens = { path = "crates/clarion-lens" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+sha2 = "0.10"
+hex = "0.4"
+clap = { version = "4", features = ["derive"] }
+ra_ap_syntax = "0.0.374"
+tempfile = "3"
