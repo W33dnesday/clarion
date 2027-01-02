@@ -299,6 +299,7 @@ fn invoke_driver_check(
             writable_dirs: vec![target_root.clone()],
             allow_network: false,
             env_overrides,
+            cache_dir: None,
         };
         run_in_sandbox(&cfg, &cargo_bin, &cargo_args)?
     };
