@@ -25,10 +25,7 @@ pub enum Effect {
     Unverified(String),
 }
 
-/// Policy vocabulary: one tag per `Effect` variant, in declaration order.
-///
-/// `clarion.policy.toml` speaks in effect *kinds* (`"Unverified"` matches every
-/// `Effect::Unverified(_)`), so these are the only strings accepted in `allow` / `deny`.
+/// Every `Effect` variant's kind tag, in declaration order.
 pub const EFFECT_KIND_TAGS: [&str; 12] = [
     "Fs",
     "Net",
@@ -39,6 +36,24 @@ pub const EFFECT_KIND_TAGS: [&str; 12] = [
     "Unsafe",
     "Ffi",
     "PanicRisk",
+    "Async",
+    "DynamicEffect",
+    "Unverified",
+];
+
+/// Policy `allow` / `deny` vocabulary: every `Effect` kind tag EXCEPT `"PanicRisk"`.
+///
+/// `PanicRisk` has its own dedicated `panic_risk = "warn" | "deny"` switch so there is
+/// never a second overlapping knob that can contradict or silently fail to suppress it.
+pub const POLICY_EFFECT_KIND_TAGS: [&str; 11] = [
+    "Fs",
+    "Net",
+    "Clock",
+    "Env",
+    "Process",
+    "SharedState",
+    "Unsafe",
+    "Ffi",
     "Async",
     "DynamicEffect",
     "Unverified",
@@ -390,10 +405,17 @@ fn de_current_schema_version<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::
 
 fn de_effect_kinds<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
     let tags = Vec::<String>::deserialize(d)?;
-    if let Some(bad) = tags.iter().find(|t| !EFFECT_KIND_TAGS.contains(&t.as_str())) {
-        return Err(D::Error::custom(format!(
-            "unknown Effect kind `{bad}`; expected one of {EFFECT_KIND_TAGS:?}"
-        )));
+    for tag in &tags {
+        if tag == "PanicRisk" {
+            return Err(D::Error::custom(
+                "`PanicRisk` cannot be used in `allow`/`deny` lists; configure it via `panic_risk = \"warn\" | \"deny\"` instead",
+            ));
+        }
+        if !POLICY_EFFECT_KIND_TAGS.contains(&tag.as_str()) {
+            return Err(D::Error::custom(format!(
+                "unknown Effect kind `{tag}`; expected one of {POLICY_EFFECT_KIND_TAGS:?}"
+            )));
+        }
     }
     Ok(tags)
 }

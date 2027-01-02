@@ -89,6 +89,35 @@ panic_risk = "block"
 }
 
 #[test]
+fn policy_config_rejects_panic_risk_in_allow_and_deny_lists() {
+    for (label, doc) in [
+        (
+            "defaults.deny",
+            "schema_version = 2\n[defaults]\ndeny = [\"PanicRisk\"]\n",
+        ),
+        (
+            "modules.allow",
+            "schema_version = 2\n[modules.\"m\"]\nallow = [\"PanicRisk\"]\n",
+        ),
+        (
+            "modules.deny",
+            "schema_version = 2\n[modules.\"m\"]\ndeny = [\"PanicRisk\"]\n",
+        ),
+    ] {
+        let err = toml::from_str::<PolicyConfig>(doc)
+            .expect_err(&format!("{label} must reject PanicRisk"))
+            .to_string();
+        assert!(
+            err.contains("panic_risk"),
+            "{label} error must direct users to `panic_risk`: {err}"
+        );
+    }
+
+    assert!(!clarion_schema::POLICY_EFFECT_KIND_TAGS.contains(&"PanicRisk"));
+    assert_eq!(clarion_schema::POLICY_EFFECT_KIND_TAGS.len(), 11);
+}
+
+#[test]
 fn policy_config_rejects_foreign_schema_versions() {
     for v in ["1", "3"] {
         let text = format!("schema_version = {v}\n");

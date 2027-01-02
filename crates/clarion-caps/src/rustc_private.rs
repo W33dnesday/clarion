@@ -1,4 +1,4 @@
-use crate::{EffectMask, parse_def_path};
+use crate::{EffectMask, parse_def_path, strip_generics, strip_type_qualifiers};
 use clarion_schema::Effect;
 
 /// Explicit allowlist of official `rustc_private` sysroot crates.
@@ -52,38 +52,41 @@ fn last_segment(path: &str) -> &str {
     }
 }
 
-/// Built-in capability ruleset for `rustc_private` sysroot compiler crates.
+/// Built-in capability ruleset for `rustc_private` sysroot compiler crates, preferring the
+/// compiler-supplied `callee_crate` (from `tcx.crate_name(resolved_did.krate)`).
 ///
 /// Intended to be consulted ONLY for crates explicitly listed in
 /// `PolicyConfig.defaults.allow_rustc_private_crates` (e.g. `clarion-driver`).
-/// Ordinary crates must never call this, keeping `rustc_*` calls `Unverified`.
+/// Never grants `rustc_private` privilege based solely on `Trait` in `<SelfTy as Trait>`
+/// so `<evil::X as rustc_driver::Callbacks>` can never spoof compiler privileges.
 ///
 /// Panic-free by construction and zero-allocation for read-only compiler queries.
-pub fn lookup_rustc_private_effects(def_path: &str) -> Option<Vec<Effect>> {
+pub fn lookup_rustc_private_effects_for_crate(
+    callee_crate: Option<&str>,
+    def_path: &str,
+) -> Option<Vec<Effect>> {
     let normalized = def_path.trim_start_matches("::");
     let first_byte = *normalized.as_bytes().first()?;
 
-    let owner_root = if first_byte == b'<' {
+    let owner_root = if let Some(krate) = callee_crate {
+        if !is_known_rustc_private_crate(krate) {
+            return None;
+        }
+        krate
+    } else if first_byte == b'<' {
         let parsed = parse_def_path(normalized);
         let self_ty = parsed.self_ty?;
-        let sr = first_segment(self_ty);
-        if sr.starts_with("rustc_") && is_known_rustc_private_crate(sr) {
+        let clean_self = strip_type_qualifiers(self_ty);
+        let sr = strip_generics(first_segment(clean_self));
+        if is_known_rustc_private_crate(sr) {
             sr
-        } else if let Some(tr) = parsed.trait_path {
-            let tr_root = first_segment(tr);
-            if tr_root.starts_with("rustc_") && is_known_rustc_private_crate(tr_root) {
-                tr_root
-            } else {
-                return None;
-            }
         } else {
+            // Never fall back to `parsed.trait_path`: a third-party type implementing a
+            // rustc trait (e.g. `<evil::X as rustc_driver::Callbacks>`) belongs to `evil`.
             return None;
         }
     } else {
-        if first_byte != b'r' || !normalized.starts_with("rustc_") {
-            return None;
-        }
-        let root = first_segment(normalized);
+        let root = strip_generics(first_segment(normalized));
         if !is_known_rustc_private_crate(root) {
             return None;
         }
@@ -91,12 +94,10 @@ pub fn lookup_rustc_private_effects(def_path: &str) -> Option<Vec<Effect>> {
     };
 
     let mut mask = EffectMask::EMPTY;
+    let method = last_segment(normalized);
 
-    // Dispatch strictly by owning sysroot crate so routine read-only `rustc_middle`/
-    // `rustc_hir`/`rustc_index` queries never scan for unrelated crate-specific symbols.
     match owner_root {
         "rustc_driver" => {
-            let method = last_segment(normalized);
             if matches!(
                 method,
                 "run_compiler" | "compiler_entrypoint" | "main" | "run"
@@ -106,25 +107,21 @@ pub fn lookup_rustc_private_effects(def_path: &str) -> Option<Vec<Effect>> {
             }
         }
         "rustc_interface" => {
-            let method = last_segment(normalized);
             if matches!(method, "run_compiler" | "create_and_enter_global_ctxt") {
                 mask.insert(EffectMask::FS | EffectMask::ENV | EffectMask::PROCESS);
             }
         }
         "rustc_span" => {
-            let last_b = normalized.as_bytes().last().copied().unwrap_or(0);
-            if matches!(last_b, b'e' | b'g') {
-                let method = last_segment(normalized);
-                if matches!(method, "load_file" | "read_file" | "read_binary_file") {
-                    mask.insert(EffectMask::FS);
-                } else if method == "span_bug" {
-                    mask.insert(EffectMask::PANIC_RISK);
-                }
-            }
-            if !mask.contains(EffectMask::FS)
-                && normalized.starts_with("rustc_span::source_map::RealFileLoader::")
+            if matches!(
+                method,
+                "load_file" | "read_file" | "read_binary_file" | "file_exists"
+            ) || normalized.contains("rustc_span::source_map::RealFileLoader")
+                || normalized.contains("rustc_span::source_map::FileLoader")
             {
                 mask.insert(EffectMask::FS);
+            }
+            if method == "span_bug" {
+                mask.insert(EffectMask::PANIC_RISK);
             }
         }
         "rustc_session" => {
@@ -133,16 +130,17 @@ pub fn lookup_rustc_private_effects(def_path: &str) -> Option<Vec<Effect>> {
             }
         }
         "rustc_middle" | "rustc_errors" => {
-            let last_b = normalized.as_bytes().last().copied().unwrap_or(0);
-            if matches!(last_b, b'g' | b't' | b'l') {
-                let method = last_segment(normalized);
-                if matches!(method, "bug" | "bug_fmt" | "span_bug" | "fatal") {
-                    mask.insert(EffectMask::PANIC_RISK);
-                }
+            if matches!(method, "bug" | "bug_fmt" | "span_bug" | "fatal") {
+                mask.insert(EffectMask::PANIC_RISK);
             }
         }
         _ => {}
     }
 
     Some(mask.to_vec())
+}
+
+/// String-only convenience wrapper around [`lookup_rustc_private_effects_for_crate`].
+pub fn lookup_rustc_private_effects(def_path: &str) -> Option<Vec<Effect>> {
+    lookup_rustc_private_effects_for_crate(None, def_path)
 }

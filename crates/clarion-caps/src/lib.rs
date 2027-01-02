@@ -2,16 +2,85 @@ pub mod policy;
 pub mod rustc_private;
 
 pub use policy::{
-    CompiledPolicy, PolicyFinding, crate_allows_rustc_private, evaluate_function_policy,
-    load_policy_config, save_policy_config, validate_policy_config,
+    PolicyFinding, crate_allows_rustc_private, evaluate_function_policy,
+    evaluate_function_policy_in_module, load_policy_config, save_policy_config,
+    validate_policy_config,
 };
-pub use rustc_private::lookup_rustc_private_effects;
+pub use rustc_private::{lookup_rustc_private_effects, lookup_rustc_private_effects_for_crate};
 
 use clarion_schema::{CapsLock, CrateCapEntry, Effect, SCHEMA_VERSION};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
+
+/// Exhaustive set of valid capability tiers accepted in `clarion.caps.lock`.
+pub const VALID_CAP_TIERS: [&str; 4] = [
+    "tier0_verified_pure",
+    "tier1_audited_pure",
+    "tier2_capability",
+    "tier3_unverified",
+];
+
+#[inline]
+pub(crate) fn eq_norm_crate_name(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    ab.iter().zip(bb.iter()).all(|(&x, &y)| {
+        let nx = if x == b'-' { b'_' } else { x };
+        let ny = if y == b'-' { b'_' } else { y };
+        nx == ny
+    })
+}
+
+/// Strip leading Rust reference/pointer/lifetime/mutability qualifiers from a printed type
+/// (e.g. `"&'a mut sub::Foo<T>"` -> `"sub::Foo<T>"`), zero-allocation and panic-free.
+pub(crate) fn strip_type_qualifiers(mut s: &str) -> &str {
+    loop {
+        s = s.trim();
+        if let Some(rest) = s.strip_prefix('&') {
+            s = rest.trim_start();
+            if let Some(after_quote) = s.strip_prefix('\'') {
+                let end = after_quote
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .unwrap_or(after_quote.len());
+                s = after_quote.get(end..).unwrap_or("").trim_start();
+            }
+            if let Some(after_mut) = s.strip_prefix("mut ") {
+                s = after_mut;
+            } else if let Some(after_raw) = s.strip_prefix("raw const ") {
+                s = after_raw;
+            } else if let Some(after_raw) = s.strip_prefix("raw mut ") {
+                s = after_raw;
+            }
+            continue;
+        }
+        if let Some(rest) = s.strip_prefix("mut ") {
+            s = rest;
+            continue;
+        }
+        if let Some(rest) = s.strip_prefix("*const ") {
+            s = rest;
+            continue;
+        }
+        if let Some(rest) = s.strip_prefix("*mut ") {
+            s = rest;
+            continue;
+        }
+        return s;
+    }
+}
+
+#[inline]
+pub(crate) fn strip_generics(seg: &str) -> &str {
+    match seg.split_once('<') {
+        Some((head, _)) => head,
+        None => seg,
+    }
+}
 
 /// Compact 12-bit mask mirroring the declaration order of [`Effect`] / `EFFECT_KIND_TAGS`.
 /// Enables zero-allocation set arithmetic and canonical sorted `Vec<Effect>` emission.
@@ -225,13 +294,7 @@ pub(crate) fn parse_def_path(def_path: &str) -> ParsedDefPath<'_> {
 
 #[inline]
 fn is_primitive_or_builtin_self_ty(self_ty: &str) -> bool {
-    let s = self_ty
-        .trim()
-        .trim_start_matches('&')
-        .trim_start_matches("mut ")
-        .trim_start_matches("*const ")
-        .trim_start_matches("*mut ")
-        .trim();
+    let s = strip_type_qualifiers(self_ty);
     if s.starts_with('[')
         || s.starts_with('(')
         || s.starts_with("fn(")
@@ -321,7 +384,15 @@ fn classify_std_root_and_rest(
         "core" => match second {
             "panicking" => mask.insert(EffectMask::PANIC_RISK),
             "ffi" => mask.insert(EffectMask::FFI),
-            "cell" => mask.insert(EffectMask::SHARED_STATE),
+            "cell" => {
+                mask.insert(EffectMask::SHARED_STATE);
+                let (third, _) = split_root_and_rest(after_second);
+                if strip_generics(third) == "RefCell"
+                    && matches!(last_segment, "borrow" | "borrow_mut")
+                {
+                    mask.insert(EffectMask::PANIC_RISK);
+                }
+            }
             "sync" => {
                 if after_second.starts_with("atomic::") {
                     mask.insert(EffectMask::SHARED_STATE);
@@ -347,6 +418,11 @@ fn classify_std_root_and_rest(
                     mask.insert(EffectMask::PANIC_RISK);
                 }
             }
+            "alloc" => {
+                if last_segment == "handle_alloc_error" {
+                    mask.insert(EffectMask::PANIC_RISK);
+                }
+            }
             _ => {}
         },
         "std" => match second {
@@ -355,12 +431,25 @@ fn classify_std_root_and_rest(
             "env" => mask.insert(EffectMask::ENV),
             "process" => mask.insert(EffectMask::PROCESS),
             "panicking" => mask.insert(EffectMask::PANIC_RISK),
+            "panic" => {
+                if matches!(last_segment, "panic_any" | "resume_unwind") {
+                    mask.insert(EffectMask::PANIC_RISK);
+                }
+            }
             "ops" => {
                 if is_ops_index_tail(after_second, last_segment) {
                     mask.insert(EffectMask::PANIC_RISK);
                 }
             }
-            "cell" => mask.insert(EffectMask::SHARED_STATE),
+            "cell" => {
+                mask.insert(EffectMask::SHARED_STATE);
+                let (third, _) = split_root_and_rest(after_second);
+                if strip_generics(third) == "RefCell"
+                    && matches!(last_segment, "borrow" | "borrow_mut")
+                {
+                    mask.insert(EffectMask::PANIC_RISK);
+                }
+            }
             "rt" => {
                 if after_second.starts_with("begin_panic") {
                     mask.insert(EffectMask::PANIC_RISK);
@@ -380,6 +469,8 @@ fn classify_std_root_and_rest(
                 let (os_sub, os_rest) = split_root_and_rest(after_second);
                 if os_sub == "fd" {
                     mask.insert(EffectMask::FS);
+                } else if os_sub == "net" {
+                    mask.insert(EffectMask::NET);
                 } else if matches!(os_sub, "unix" | "linux" | "darwin" | "windows" | "wasi") {
                     let (cap, _) = split_root_and_rest(os_rest);
                     match cap {
@@ -392,6 +483,8 @@ fn classify_std_root_and_rest(
                 }
             }
             "io" => {
+                // `std::io::{stdin, stdout, stderr, _print}` (`println!`) intentionally stays
+                // non-Fs; OS pipes still carry `Fs`.
                 if after_second == "pipe"
                     || after_second.starts_with("pipe::")
                     || after_second.starts_with("PipeReader::")
@@ -422,6 +515,7 @@ fn classify_std_root_and_rest(
             "time" => {
                 if after_second.starts_with("SystemTime::now")
                     || after_second.starts_with("Instant::now")
+                    || after_second.starts_with("Instant::elapsed")
                 {
                     mask.insert(EffectMask::CLOCK);
                 }
@@ -429,12 +523,18 @@ fn classify_std_root_and_rest(
             "thread" => {
                 if after_second.starts_with("sleep") {
                     mask.insert(EffectMask::CLOCK);
-                } else if after_second.starts_with("LocalKey::") {
+                } else if after_second.starts_with("LocalKey::")
+                    || after_second.starts_with("spawn")
+                    || after_second.starts_with("scope")
+                    || (after_second.starts_with("Builder::")
+                        && matches!(last_segment, "spawn" | "spawn_unchecked"))
+                {
                     mask.insert(EffectMask::SHARED_STATE);
                 }
             }
             "sync" => {
-                let (third, _) = split_root_and_rest(after_second);
+                let (third_raw, _) = split_root_and_rest(after_second);
+                let third = strip_generics(third_raw);
                 if matches!(
                     third,
                     "atomic"
@@ -444,8 +544,14 @@ fn classify_std_root_and_rest(
                         | "RwLock"
                         | "once_lock"
                         | "OnceLock"
+                        | "lazy_lock"
+                        | "LazyLock"
                         | "once"
                         | "Once"
+                        | "barrier"
+                        | "Barrier"
+                        | "condvar"
+                        | "Condvar"
                         | "mpsc"
                 ) {
                     mask.insert(EffectMask::SHARED_STATE);
@@ -478,8 +584,13 @@ fn is_panicking_tail_method(last_segment: &str) -> bool {
         last_segment,
         "unwrap"
             | "expect"
+            | "unwrap_err"
+            | "expect_err"
             | "unwrap_failed"
             | "expect_failed"
+            | "panic_any"
+            | "resume_unwind"
+            | "handle_alloc_error"
             | "slice_index_fail"
             | "slice_start_index_len_fail"
             | "slice_end_index_len_fail"
@@ -500,70 +611,36 @@ pub struct CapsCheckReport {
     pub ok: bool,
 }
 
-/// Built-in authoritative capability baseline for `core` / `alloc` / `std` / `libc`.
+/// Built-in authoritative capability baseline for `core` / `alloc` / `std` / `libc`,
+/// preferring the compiler-supplied `callee_crate` (from `tcx.crate_name(resolved_did.krate)`)
+/// so external crates can never spoof std paths.
 ///
-/// Splits `Effect::Process` from `Effect::Env`, tags `libc::` and C-FFI `core::ffi::`
-/// boundaries with `Effect::Ffi`, handles trait-qualified `<SelfTy as Trait>::item`
-/// paths cleanly without confusing user trait impls for std, and runs zero-allocation
-/// for pure calls. Panic-free by construction (safe under `panic_risk = "deny"`).
-pub fn lookup_builtin_std_effects(def_path: &str) -> Option<Vec<Effect>> {
+/// Panic-free by construction (safe under `panic_risk = "deny"`).
+pub fn lookup_builtin_std_effects_for_crate(
+    callee_crate: Option<&str>,
+    def_path: &str,
+) -> Option<Vec<Effect>> {
+    if let Some(krate) = callee_crate {
+        if !is_std_family_root(krate) {
+            return None;
+        }
+    }
+
     let normalized = def_path.trim_start_matches("::");
     let first_byte = *normalized.as_bytes().first()?;
 
-    // Fast path for non-trait-qualified paths: strip exact crate prefix once
-    // without re-splitting root, and skip reverse `::` scan unless the tail byte
-    // can actually match a panicking / Path / Index method name.
     if first_byte != b'<' {
-        let (root, rest) = match first_byte {
-            b'c' => {
-                if let Some(r) = normalized.strip_prefix("core::") {
-                    ("core", r)
-                } else if normalized == "core" {
-                    ("core", "")
-                } else {
-                    return None;
-                }
-            }
-            b'a' => {
-                if let Some(r) = normalized.strip_prefix("alloc::") {
-                    ("alloc", r)
-                } else if normalized == "alloc" {
-                    ("alloc", "")
-                } else {
-                    return None;
-                }
-            }
-            b's' => {
-                if let Some(r) = normalized.strip_prefix("std::") {
-                    ("std", r)
-                } else if normalized == "std" {
-                    ("std", "")
-                } else {
-                    return None;
-                }
-            }
-            b'l' => {
-                if normalized.starts_with("libc::") || normalized == "libc" {
-                    return Some(vec![Effect::Ffi]);
-                } else {
-                    return None;
-                }
-            }
-            _ => return None,
-        };
+        let (root, rest) = split_root_and_rest(normalized);
+        if !is_std_family_root(root) {
+            return None;
+        }
+        if root == "libc" {
+            return Some(vec![Effect::Ffi]);
+        }
 
-        let last_b = rest.as_bytes().last().copied().unwrap_or(0);
-        let need_tail = matches!(
-            last_b,
-            b'p' | b't' | b'd' | b'l' | b'x' | b's' | b'e' | b'r' | b'k' | b'a'
-        );
-        let last_segment = if need_tail {
-            match rest.rsplit_once("::") {
-                Some((_, tail)) => tail,
-                None => rest,
-            }
-        } else {
-            ""
+        let last_segment = match rest.rsplit_once("::") {
+            Some((_, tail)) => tail,
+            None => rest,
         };
 
         let mut mask = EffectMask::EMPTY;
@@ -577,23 +654,29 @@ pub fn lookup_builtin_std_effects(def_path: &str) -> Option<Vec<Effect>> {
     // Trait-qualified path: `<SelfTy as Trait>::item`
     let parsed = parse_def_path(normalized);
     let self_ty = parsed.self_ty?;
-    if !is_primitive_or_builtin_self_ty(self_ty) {
-        return None;
+    let clean_self = strip_type_qualifiers(self_ty);
+
+    // When the compiler didn't give `callee_crate`, require BOTH `SelfTy` and `Trait`
+    // to belong to the std family so user impls of std traits are never misclassified.
+    if callee_crate.is_none() {
+        if !is_primitive_or_builtin_self_ty(clean_self) {
+            return None;
+        }
+        if let Some(trait_path) = parsed.trait_path {
+            let (tr_root, _) = split_root_and_rest(trait_path);
+            if !is_std_family_root(tr_root) {
+                return None;
+            }
+        }
     }
 
     let mut mask = EffectMask::EMPTY;
     if let Some(trait_path) = parsed.trait_path {
         let (tr_root, tr_rest) = split_root_and_rest(trait_path);
-        if !is_std_family_root(tr_root) {
-            return None;
+        if is_std_family_root(tr_root) {
+            classify_std_root_and_rest(tr_root, tr_rest, parsed.last_segment, &mut mask);
         }
-        classify_std_root_and_rest(tr_root, tr_rest, parsed.last_segment, &mut mask);
     }
-    let clean_self = self_ty
-        .trim()
-        .trim_start_matches('&')
-        .trim_start_matches("mut ")
-        .trim();
     classify_std_path(clean_self, parsed.last_segment, &mut mask);
 
     if is_panicking_tail_method(parsed.last_segment) {
@@ -603,39 +686,180 @@ pub fn lookup_builtin_std_effects(def_path: &str) -> Option<Vec<Effect>> {
     Some(mask.to_vec())
 }
 
-pub fn lookup_callee_effects(caps: &CapsLock, def_path: &str) -> CapLookup {
-    if let Some(builtin) = lookup_builtin_std_effects(def_path) {
+/// String-only convenience wrapper around [`lookup_builtin_std_effects_for_crate`].
+pub fn lookup_builtin_std_effects(def_path: &str) -> Option<Vec<Effect>> {
+    lookup_builtin_std_effects_for_crate(None, def_path)
+}
+
+/// Check whether an override key `ov_path` legitimately belongs to `crate_name`
+/// (matching Rust orphan rules: either the path starts with `crate_name::`, or in a
+/// trait-qualified `<SelfTy as Trait>::item`, either `SelfTy` or `Trait` originates
+/// from `crate_name`). Prevents cross-crate laundering in `clarion.caps.lock`.
+fn override_belongs_to_crate(crate_name: &str, ov_path: &str) -> bool {
+    let normalized = ov_path.trim_start_matches("::");
+    if normalized.is_empty() || crate_name.is_empty() {
+        return false;
+    }
+    if !normalized.starts_with('<') {
+        let (root, _) = split_root_and_rest(normalized);
+        return eq_norm_crate_name(strip_generics(root), crate_name);
+    }
+    let parsed = parse_def_path(normalized);
+    if let Some(self_ty) = parsed.self_ty {
+        let clean_self = strip_type_qualifiers(self_ty);
+        let (sr, _) = split_root_and_rest(clean_self);
+        if eq_norm_crate_name(strip_generics(sr), crate_name) {
+            return true;
+        }
+    }
+    if let Some(trait_path) = parsed.trait_path {
+        let (tr, _) = split_root_and_rest(trait_path);
+        if eq_norm_crate_name(strip_generics(tr), crate_name) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Extract a best-effort owning crate name from `def_path` when the caller did not
+/// supply `callee_crate` from the compiler.
+fn infer_crate_from_def_path(def_path: &str) -> Option<&str> {
+    let normalized = def_path.trim_start_matches("::");
+    if normalized.is_empty() {
+        return None;
+    }
+    if !normalized.starts_with('<') {
+        let (root, _) = split_root_and_rest(normalized);
+        let r = strip_generics(root);
+        return if r.is_empty() { None } else { Some(r) };
+    }
+    let parsed = parse_def_path(normalized);
+    if let Some(self_ty) = parsed.self_ty {
+        let clean_self = strip_type_qualifiers(self_ty);
+        if !is_primitive_or_builtin_self_ty(clean_self) {
+            let (sr, _) = split_root_and_rest(clean_self);
+            let r = strip_generics(sr);
+            if !r.is_empty() {
+                return Some(r);
+            }
+        }
+    }
+    if let Some(trait_path) = parsed.trait_path {
+        let (tr, _) = split_root_and_rest(trait_path);
+        let r = strip_generics(tr);
+        if !r.is_empty() && !is_std_family_root(r) {
+            return Some(r);
+        }
+    }
+    None
+}
+
+/// Fail-closed validation of `clarion.caps.lock`:
+/// - Every `default_tier` and override `tier` must be one of [`VALID_CAP_TIERS`].
+/// - Every override key must belong to its enclosing `[[crate]].name` (blocks cross-crate laundering).
+/// - Every effect tag in `overrides.*.effects` must parse cleanly via [`Effect::from_tag`]
+///   (blocks typos and bare `"Unverified"` / `"DynamicEffect"` that would otherwise drop to pure).
+pub fn validate_caps_lock(caps: &CapsLock) -> Result<(), String> {
+    for entry in &caps.crates {
+        if entry.name.trim().is_empty() {
+            return Err("clarion.caps.lock contains a [[crate]] entry with empty name".to_string());
+        }
+        if !VALID_CAP_TIERS.contains(&entry.default_tier.as_str()) {
+            return Err(format!(
+                "invalid default_tier `{}` for crate `{}` in clarion.caps.lock; expected one of {VALID_CAP_TIERS:?}",
+                entry.default_tier, entry.name
+            ));
+        }
+        for (ov_path, ov) in &entry.overrides {
+            if !VALID_CAP_TIERS.contains(&ov.tier.as_str()) {
+                return Err(format!(
+                    "invalid override tier `{}` for `{ov_path}` under crate `{}`; expected one of {VALID_CAP_TIERS:?}",
+                    ov.tier, entry.name
+                ));
+            }
+            if !override_belongs_to_crate(&entry.name, ov_path) {
+                return Err(format!(
+                    "cross-crate override `{ov_path}` is not allowed under crate `{}` in clarion.caps.lock",
+                    entry.name
+                ));
+            }
+            for tag in &ov.effects {
+                if Effect::from_tag(tag).is_none() {
+                    return Err(format!(
+                        "invalid effect tag `{tag}` in override `{ov_path}` under crate `{}` (parameterized effects require payload, e.g. `DynamicEffect(...)`)",
+                        entry.name
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Resolve capability effects for a callee using compiler-supplied `callee_crate`
+/// (from `tcx.crate_name(resolved_did.krate)`) when available, failing closed on any
+/// unknown tier, malformed effect tag, or cross-crate override mismatch.
+pub fn lookup_callee_effects_for_crate(
+    caps: &CapsLock,
+    callee_crate: Option<&str>,
+    def_path: &str,
+) -> CapLookup {
+    if let Some(builtin) = lookup_builtin_std_effects_for_crate(callee_crate, def_path) {
         return CapLookup::Known(builtin);
     }
 
     let normalized = def_path.trim_start_matches("::");
-    let crate_prefix = normalized.split("::").next().unwrap_or("");
-    let crate_prefix_dash = crate_prefix.replace('_', "-");
+    let Some(target_crate) = callee_crate.or_else(|| infer_crate_from_def_path(normalized)) else {
+        return CapLookup::Unverified(normalized.to_string());
+    };
+
+    let mut matched_any = false;
+    let mut all_matched_default_pure = true;
 
     for entry in &caps.crates {
+        if !eq_norm_crate_name(&entry.name, target_crate) {
+            continue;
+        }
+        matched_any = true;
+
         if let Some(ov) = entry.overrides.get(normalized) {
-            if ov.tier == "tier3_unverified" {
+            if !override_belongs_to_crate(&entry.name, normalized) {
                 return CapLookup::Unverified(normalized.to_string());
             }
-            let parsed: Vec<Effect> = ov
-                .effects
-                .iter()
-                .filter_map(|t| Effect::from_tag(t))
-                .collect();
-            return CapLookup::Known(parsed);
-        }
-        let entry_norm = entry.name.replace('-', "_");
-        if entry_norm == crate_prefix || entry.name == crate_prefix_dash {
-            if entry.default_tier == "tier0_verified_pure"
-                || entry.default_tier == "tier1_audited_pure"
-            {
-                return CapLookup::Known(vec![]);
+            match ov.tier.as_str() {
+                "tier0_verified_pure" | "tier1_audited_pure" | "tier2_capability" => {
+                    let mut parsed = Vec::with_capacity(ov.effects.len());
+                    for tag in &ov.effects {
+                        match Effect::from_tag(tag) {
+                            Some(eff) => parsed.push(eff),
+                            None => return CapLookup::Unverified(normalized.to_string()),
+                        }
+                    }
+                    return CapLookup::Known(parsed);
+                }
+                // `tier3_unverified` or any misspelled/unknown tier fails closed.
+                _ => return CapLookup::Unverified(normalized.to_string()),
             }
-            return CapLookup::Unverified(normalized.to_string());
+        }
+
+        if !matches!(
+            entry.default_tier.as_str(),
+            "tier0_verified_pure" | "tier1_audited_pure"
+        ) {
+            all_matched_default_pure = false;
         }
     }
 
-    CapLookup::Unverified(normalized.to_string())
+    if matched_any && all_matched_default_pure {
+        CapLookup::Known(vec![])
+    } else {
+        CapLookup::Unverified(normalized.to_string())
+    }
+}
+
+/// String-only convenience wrapper around [`lookup_callee_effects_for_crate`].
+pub fn lookup_callee_effects(caps: &CapsLock, def_path: &str) -> CapLookup {
+    lookup_callee_effects_for_crate(caps, None, def_path)
 }
 
 pub fn load_caps_lock(path: &Path) -> Result<CapsLock, String> {
@@ -644,10 +868,14 @@ pub fn load_caps_lock(path: &Path) -> Result<CapsLock, String> {
     }
     let content = fs::read_to_string(path)
         .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-    toml::from_str(&content).map_err(|e| format!("failed to parse {}: {e}", path.display()))
+    let caps: CapsLock =
+        toml::from_str(&content).map_err(|e| format!("failed to parse {}: {e}", path.display()))?;
+    validate_caps_lock(&caps)?;
+    Ok(caps)
 }
 
 pub fn save_caps_lock(path: &Path, caps: &CapsLock) -> Result<(), String> {
+    validate_caps_lock(caps)?;
     let serialized = toml::to_string_pretty(caps)
         .map_err(|e| format!("failed to serialize clarion.caps.lock: {e}"))?;
     fs::write(path, serialized).map_err(|e| format!("failed to write {}: {e}", path.display()))

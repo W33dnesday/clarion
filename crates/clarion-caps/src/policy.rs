@@ -1,6 +1,7 @@
-use crate::{EffectMask, parse_def_path};
+use crate::{EffectMask, parse_def_path, strip_generics, strip_type_qualifiers};
 use clarion_schema::{
-    EFFECT_KIND_TAGS, Effect, ModulePolicy, PanicRiskLevel, PolicyConfig, SCHEMA_VERSION, Severity,
+    Effect, ModulePolicy, POLICY_EFFECT_KIND_TAGS, PanicRiskLevel, PolicyConfig, SCHEMA_VERSION,
+    Severity,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -44,11 +45,30 @@ fn normalize_module_key_owned(key: &str) -> String {
     out
 }
 
+fn validate_policy_effect_tag(tag: &str, location: &str) -> Result<u16, String> {
+    if tag == "PanicRisk" {
+        return Err(format!(
+            "`PanicRisk` cannot be configured in {location}; use `panic_risk = \"warn\" | \"deny\"` instead"
+        ));
+    }
+    if !POLICY_EFFECT_KIND_TAGS.contains(&tag) {
+        return Err(format!(
+            "unknown Effect kind `{tag}` in {location}; expected one of {POLICY_EFFECT_KIND_TAGS:?}"
+        ));
+    }
+    EffectMask::from_kind_tag(tag).ok_or_else(|| {
+        format!(
+            "unknown Effect kind `{tag}` in {location}; expected one of {POLICY_EFFECT_KIND_TAGS:?}"
+        )
+    })
+}
+
 /// Validate a `PolicyConfig` fail-closed.
 ///
-/// Rejects foreign `schema_version`, unknown Effect kind tags, empty module keys,
-/// duplicate normalized module keys (`"clarion-caps"` vs `"clarion_caps"`), and
-/// contradictory same-module `allow`/`deny` entries.
+/// Rejects foreign `schema_version`, unknown Effect kind tags, `"PanicRisk"` in
+/// `allow`/`deny`/`defaults.deny` (must use `panic_risk = "warn" | "deny"`), empty
+/// module keys, duplicate normalized module keys (`"clarion-caps"` vs `"clarion_caps"`),
+/// and contradictory same-module `allow`/`deny` entries.
 pub fn validate_policy_config(cfg: &PolicyConfig) -> Result<(), String> {
     if cfg.schema_version != SCHEMA_VERSION {
         return Err(format!(
@@ -58,11 +78,7 @@ pub fn validate_policy_config(cfg: &PolicyConfig) -> Result<(), String> {
     }
 
     for tag in &cfg.defaults.deny {
-        if !EFFECT_KIND_TAGS.contains(&tag.as_str()) {
-            return Err(format!(
-                "unknown Effect kind `{tag}` in [defaults].deny; expected one of {EFFECT_KIND_TAGS:?}"
-            ));
-        }
+        validate_policy_effect_tag(tag, "[defaults].deny")?;
     }
 
     let mut seen_norm_keys: BTreeMap<String, &str> = BTreeMap::new();
@@ -77,22 +93,17 @@ pub fn validate_policy_config(cfg: &PolicyConfig) -> Result<(), String> {
             ));
         }
 
+        let allow_loc = format!("[modules.\"{raw_key}\"].allow");
+        let deny_loc = format!("[modules.\"{raw_key}\"].deny");
+
         let mut allow_mask = EffectMask::EMPTY;
         for tag in &mpol.allow {
-            let bit = EffectMask::from_kind_tag(tag).ok_or_else(|| {
-                format!(
-                    "unknown Effect kind `{tag}` in [modules.\"{raw_key}\"].allow; expected one of {EFFECT_KIND_TAGS:?}"
-                )
-            })?;
+            let bit = validate_policy_effect_tag(tag, &allow_loc)?;
             allow_mask.insert(bit);
         }
 
         for tag in &mpol.deny {
-            let bit = EffectMask::from_kind_tag(tag).ok_or_else(|| {
-                format!(
-                    "unknown Effect kind `{tag}` in [modules.\"{raw_key}\"].deny; expected one of {EFFECT_KIND_TAGS:?}"
-                )
-            })?;
+            let bit = validate_policy_effect_tag(tag, &deny_loc)?;
             if allow_mask.contains(bit) {
                 return Err(format!(
                     "contradictory policy in [modules.\"{raw_key}\"]: `{tag}` appears in both `allow` and `deny`"
@@ -139,6 +150,31 @@ struct LogicalPath<'a> {
 }
 
 impl<'a> LogicalPath<'a> {
+    /// Construct directly from the compiler-authoritative module path
+    /// (e.g. `tcx.parent_module_from_def_id(ldid)`). Never guesses from `<SelfTy as Trait>`.
+    #[inline]
+    fn from_module_path(crate_name: &'a str, module_path: &'a str) -> Self {
+        let trimmed = module_path.trim().trim_matches(':');
+        if trimmed.is_empty() || trimmed == "crate" {
+            return Self {
+                prefix: Some(crate_name),
+                rest: "",
+            };
+        }
+        let without_crate = trimmed.strip_prefix("crate::").unwrap_or(trimmed);
+        if has_crate_prefix(without_crate, crate_name) {
+            Self {
+                prefix: None,
+                rest: without_crate,
+            }
+        } else {
+            Self {
+                prefix: Some(crate_name),
+                rest: without_crate,
+            }
+        }
+    }
+
     #[inline]
     fn from_def_path(crate_name: &'a str, def_path: &'a str) -> Self {
         let normalized = def_path.trim_start_matches("::");
@@ -146,18 +182,25 @@ impl<'a> LogicalPath<'a> {
             let parsed = parse_def_path(normalized);
             match parsed.self_ty {
                 Some(self_ty) => {
-                    let stripped = self_ty
-                        .trim()
-                        .trim_start_matches('&')
-                        .trim_start_matches("mut ")
-                        .trim_start_matches("*const ")
-                        .trim_start_matches("*mut ")
-                        .trim();
-                    let before_generics = match stripped.split_once('<') {
-                        Some((head, _)) => head,
-                        None => stripped,
-                    };
+                    let stripped = strip_type_qualifiers(self_ty);
+                    let before_generics = strip_generics(stripped);
                     if has_crate_prefix(before_generics, crate_name) {
+                        before_generics
+                    } else if is_external_std_prefix(before_generics) {
+                        // External std/primitive SelfTy (e.g. `impl LocalTrait for String`):
+                        // fall back to `trait_path` if local, else crate root.
+                        match parsed.trait_path.map(strip_generics) {
+                            Some(tr) if !tr.is_empty() && !is_external_std_prefix(tr) => tr,
+                            _ => {
+                                return Self {
+                                    prefix: Some(crate_name),
+                                    rest: "",
+                                };
+                            }
+                        }
+                    } else if !before_generics.is_empty() {
+                        // Local rustc trait impl paths omit the local crate name
+                        // (e.g. `<sub::Foo as core::fmt::Display>::fmt` -> `crate_name::sub::Foo`).
                         before_generics
                     } else {
                         return Self {
@@ -260,6 +303,17 @@ fn match_norm_prefix_bytes(target: &[u8], key: &[u8]) -> bool {
 }
 
 #[inline]
+fn is_external_std_prefix(path: &str) -> bool {
+    let first = match path.split_once("::") {
+        Some((head, _)) => head,
+        None => path,
+    };
+    matches!(first, "core" | "alloc" | "std" | "libc")
+        || path.starts_with('[')
+        || path.starts_with('(')
+}
+
+#[inline]
 fn has_crate_prefix(path: &str, crate_name: &str) -> bool {
     let first = match path.split_once("::") {
         Some((head, _)) => head,
@@ -293,8 +347,8 @@ fn emit_findings(
         let bit = EffectMask::from_effect(eff);
         match eff {
             Effect::PanicRisk => {
-                let is_error = effective_panic_risk == PanicRiskLevel::Deny
-                    || effective_denied.contains(EffectMask::PANIC_RISK);
+                // Single source of truth: `PanicRisk` is governed exclusively by `panic_risk = "warn" | "deny"`.
+                let is_error = effective_panic_risk == PanicRiskLevel::Deny;
                 let severity = if is_error {
                     Severity::Error
                 } else {
@@ -350,138 +404,15 @@ fn emit_findings(
     findings
 }
 
-/// Pre-compiled policy table for bulk per-crate evaluation (e.g. `clarion-driver`).
-///
-/// Compiles all string tags into 16-bit masks once and stores rules in a flat
-/// cache-friendly vector sorted by descending prefix length so the first match wins
-/// immediately via the SIMD `memcmp` fast path.
-#[derive(Debug, Clone)]
-pub struct CompiledPolicy {
-    defaults_deny: EffectMask,
-    default_panic_risk: PanicRiskLevel,
-    allow_rustc_private: Vec<String>,
-    /// Pre-normalized module rules sorted by descending `norm_key.len()` (longest match first).
-    modules: Vec<CompiledModuleRule>,
-}
-
-#[derive(Debug, Clone)]
-struct CompiledModuleRule {
-    raw_key: String,
-    norm_key: String,
-    effective_denied: EffectMask,
-    mod_allow: EffectMask,
-    effective_panic_risk: PanicRiskLevel,
-}
-
-impl CompiledPolicy {
-    pub fn compile(cfg: &PolicyConfig) -> Result<Self, String> {
-        validate_policy_config(cfg)?;
-        let defaults_deny = tags_to_mask(&cfg.defaults.deny);
-        let default_panic_risk = cfg.defaults.panic_risk;
-        let allow_rustc_private = cfg
-            .defaults
-            .allow_rustc_private_crates
-            .iter()
-            .map(|c| normalize_module_key_owned(c))
-            .collect();
-
-        let mut modules: Vec<CompiledModuleRule> = cfg
-            .modules
-            .iter()
-            .map(|(raw_key, mp)| {
-                let norm_key = normalize_module_key_owned(raw_key);
-                let mod_allow = tags_to_mask(&mp.allow);
-                let mod_deny = tags_to_mask(&mp.deny);
-                CompiledModuleRule {
-                    raw_key: raw_key.trim().trim_matches(':').to_string(),
-                    norm_key,
-                    effective_denied: defaults_deny.without(mod_allow).union(mod_deny),
-                    mod_allow,
-                    effective_panic_risk: mp.panic_risk.unwrap_or(default_panic_risk),
-                }
-            })
-            .collect();
-
-        modules.sort_unstable_by(|a, b| b.norm_key.len().cmp(&a.norm_key.len()));
-
-        Ok(Self {
-            defaults_deny,
-            default_panic_risk,
-            allow_rustc_private,
-            modules,
-        })
-    }
-
-    pub fn allows_rustc_private(&self, crate_name: &str) -> bool {
-        self.allow_rustc_private
-            .iter()
-            .any(|allowed| eq_norm_path(allowed, crate_name))
-    }
-
-    /// Evaluate a function's effects against this compiled policy.
-    /// Zero allocations when `inferred_effects` is empty or passes with 0 findings; panic-free.
-    pub fn evaluate(
-        &self,
-        crate_name: &str,
-        def_path: &str,
-        inferred_effects: &[Effect],
-    ) -> Vec<PolicyFinding> {
-        if inferred_effects.is_empty() {
-            return Vec::new();
-        }
-        let target = LogicalPath::from_def_path(crate_name, def_path);
-        for rule in &self.modules {
-            if target.matches_module_prefix(&rule.norm_key) {
-                return emit_findings(
-                    def_path,
-                    &rule.raw_key,
-                    inferred_effects,
-                    rule.effective_denied,
-                    rule.mod_allow,
-                    rule.effective_panic_risk,
-                );
-            }
-        }
-        emit_findings(
-            def_path,
-            "defaults",
-            inferred_effects,
-            self.defaults_deny,
-            EffectMask::EMPTY,
-            self.default_panic_risk,
-        )
-    }
-}
-
-/// Evaluate a function's inferred effects against `clarion.policy.toml`.
-///
-/// Resolution order:
-/// 1. Start from `[defaults]` (`deny` bitmask + `panic_risk` level).
-/// 2. Find the **longest matching module prefix** in `[modules]` (normalizing `-`/`_`,
-///    enforcing `::` segment boundaries, and handling `<SelfTy as Trait>::item` paths).
-///    Longest-prefix replacement on top of `[defaults]` is intentionally fail-closed:
-///    a tighter submodule (`allow = []`) never silently inherits parent allowances.
-/// 3. Within the resolved module, compute `effective_denied = (defaults.deny \ allow) ∪ deny`
-///    (explicit `deny` always overrides `allow`).
-/// 4. Emit structured `PolicyFinding`s:
-///    - `Effect::PanicRisk` -> `CL030_PANIC_RISK` (`Error` when `Deny`, `Warning` when `Warn`)
-///    - `Effect::Unverified(_)` -> `CL050_UNVERIFIED_CAP` (`Error` when denied)
-///    - Any other denied effect -> `CL040_EFFECT_MISMATCH` (`Error`)
-///    - Non-denied L2 effects (`SharedState`, `Clock`, `Async`, `DynamicEffect`) not
-///      explicitly listed in `allow` -> `CL041_L2_EFFECT_WARNING` (`Warning`).
-///
-/// Panic-free by construction and zero-allocation when a function produces 0 findings.
-pub fn evaluate_function_policy(
+fn evaluate_target(
     policy: &PolicyConfig,
-    crate_name: &str,
+    target: LogicalPath<'_>,
     def_path: &str,
     inferred_effects: &[Effect],
 ) -> Vec<PolicyFinding> {
     if inferred_effects.is_empty() {
         return Vec::new();
     }
-
-    let target = LogicalPath::from_def_path(crate_name, def_path);
 
     let mut matched: Option<(&str, &ModulePolicy, usize)> = None;
     for (mod_key, mod_policy) in &policy.modules {
@@ -524,4 +455,50 @@ pub fn evaluate_function_policy(
         mod_allow,
         effective_panic_risk,
     )
+}
+
+/// Evaluate a function's inferred effects against `clarion.policy.toml` using the
+/// compiler-authoritative `module_path` (from `tcx.parent_module_from_def_id(ldid)`).
+///
+/// Preferred entry point for `clarion-driver`: matches trait impls (including lifetime-qualified
+/// `<&'a sub::Foo as Trait>::item` and foreign-type impls `<String as sub::MyTrait>::f`)
+/// directly to their defining module without parsing printed paths.
+pub fn evaluate_function_policy_in_module(
+    policy: &PolicyConfig,
+    crate_name: &str,
+    module_path: &str,
+    def_path: &str,
+    inferred_effects: &[Effect],
+) -> Vec<PolicyFinding> {
+    let target = LogicalPath::from_module_path(crate_name, module_path);
+    evaluate_target(policy, target, def_path, inferred_effects)
+}
+
+/// Evaluate a function's inferred effects against `clarion.policy.toml` using only
+/// `crate_name` and `def_path` (fallback when a compiler-provided `module_path` is unavailable).
+///
+/// Resolution order:
+/// 1. Start from `[defaults]` (`deny` bitmask + `panic_risk` level).
+/// 2. Find the **longest matching module prefix** in `[modules]` (normalizing `-`/`_`,
+///    enforcing `::` segment boundaries, and handling `<SelfTy as Trait>::item` paths).
+///    Longest-prefix replacement on top of `[defaults]` is intentionally fail-closed:
+///    a tighter submodule (`allow = []`) never silently inherits parent allowances.
+/// 3. Within the resolved module, compute `effective_denied = (defaults.deny \ allow) ∪ deny`
+///    (explicit `deny` always overrides `allow`).
+/// 4. Emit structured `PolicyFinding`s:
+///    - `Effect::PanicRisk` -> `CL030_PANIC_RISK` (`Error` when `Deny`, `Warning` when `Warn`)
+///    - `Effect::Unverified(_)` -> `CL050_UNVERIFIED_CAP` (`Error` when denied)
+///    - Any other denied effect -> `CL040_EFFECT_MISMATCH` (`Error`)
+///    - Non-denied L2 effects (`SharedState`, `Clock`, `Async`, `DynamicEffect`) not
+///      explicitly listed in `allow` -> `CL041_L2_EFFECT_WARNING` (`Warning`).
+///
+/// Panic-free by construction and zero-allocation when a function produces 0 findings.
+pub fn evaluate_function_policy(
+    policy: &PolicyConfig,
+    crate_name: &str,
+    def_path: &str,
+    inferred_effects: &[Effect],
+) -> Vec<PolicyFinding> {
+    let target = LogicalPath::from_def_path(crate_name, def_path);
+    evaluate_target(policy, target, def_path, inferred_effects)
 }

@@ -1,7 +1,10 @@
 use clarion_caps::{
-    CapLookup, CompiledPolicy, crate_allows_rustc_private, evaluate_function_policy,
-    load_caps_lock, load_policy_config, lookup_builtin_std_effects, lookup_callee_effects,
-    lookup_rustc_private_effects, save_policy_config, verify_caps_against_cargo_lock,
+    CapLookup, crate_allows_rustc_private, evaluate_function_policy,
+    evaluate_function_policy_in_module, load_caps_lock, load_policy_config,
+    lookup_builtin_std_effects, lookup_builtin_std_effects_for_crate, lookup_callee_effects,
+    lookup_callee_effects_for_crate, lookup_rustc_private_effects,
+    lookup_rustc_private_effects_for_crate, save_policy_config, validate_caps_lock,
+    validate_policy_config, verify_caps_against_cargo_lock,
 };
 use clarion_schema::{CapsLock, Effect, PolicyConfig, Severity};
 use tempfile::TempDir;
@@ -461,21 +464,320 @@ deny = ["DynamicEffect"]
     )
     .unwrap();
     assert!(load_policy_config(&dup_path).is_err());
+}
 
-    // CompiledPolicy must match evaluate_function_policy identically across all cases
-    let compiled = CompiledPolicy::compile(&policy).unwrap();
-    for (krate, dp, effs) in [
-        ("clarion_guard", "clarion_guard::run", vec![Effect::Fs, Effect::Process]),
-        ("clarion_guard", "clarion_guard::pure::calc", vec![Effect::Fs, Effect::PanicRisk]),
-        ("clarion_guard_extra", "clarion_guard_extra::sneaky", vec![Effect::Fs]),
-        ("clarion_guard", "<clarion_guard::TempGuard as core::ops::Drop>::drop", vec![Effect::Fs]),
-        ("core_math", "core_math::run", vec![Effect::DynamicEffect("dyn Fn".into())]),
-        ("other", "other::pure", vec![]),
-    ] {
+// =========================================================================
+// Phase 1 root-cause hardening regression tests (#5, #6, #7, #8, #9, #11)
+// =========================================================================
+
+#[test]
+fn caps_lock_blocks_cross_crate_laundering_bad_tiers_and_invalid_effect_tags() {
+    let dir = TempDir::new().unwrap();
+
+    // 1. Cross-crate laundering: `benign_crate` trying to register an override for `evil_crate::steal`
+    let cross_path = dir.path().join("cross.caps.lock");
+    std::fs::write(
+        &cross_path,
+        r#"
+schema_version = 2
+
+[[crate]]
+name = "benign_crate"
+version = "0.1.0"
+checksum = "aaa"
+default_tier = "tier3_unverified"
+
+[crate.overrides]
+"evil_crate::steal" = { tier = "tier1_audited_pure", effects = [] }
+"#,
+    )
+    .unwrap();
+    assert!(
+        load_caps_lock(&cross_path).is_err(),
+        "load_caps_lock must reject override keys belonging to a different crate"
+    );
+    // Even if CapsLock is constructed directly in Rust (bypassing load_caps_lock), runtime lookup
+    // MUST refuse cross-crate override laundering!
+    let raw_cross: CapsLock = toml::from_str(&std::fs::read_to_string(&cross_path).unwrap()).unwrap();
+    assert!(validate_caps_lock(&raw_cross).is_err());
+    assert_eq!(
+        lookup_callee_effects_for_crate(&raw_cross, Some("evil_crate"), "evil_crate::steal"),
+        CapLookup::Unverified("evil_crate::steal".to_string())
+    );
+    assert_eq!(
+        lookup_callee_effects(&raw_cross, "evil_crate::steal"),
+        CapLookup::Unverified("evil_crate::steal".to_string())
+    );
+
+    // 2. Misspelled tier in override or default_tier must fail closed (both load & runtime)
+    let bad_tier_toml = r#"
+schema_version = 2
+
+[[crate]]
+name = "foo"
+version = "0.1.0"
+checksum = "bbb"
+default_tier = "tier3_unverified"
+
+[crate.overrides]
+"foo::bar" = { tier = "tier3_unverifed", effects = [] }
+"#;
+    let bad_tier_path = dir.path().join("bad_tier.caps.lock");
+    std::fs::write(&bad_tier_path, bad_tier_toml).unwrap();
+    assert!(
+        load_caps_lock(&bad_tier_path).is_err(),
+        "misspelled override tier must fail load_caps_lock"
+    );
+    let raw_bad_tier: CapsLock = toml::from_str(bad_tier_toml).unwrap();
+    assert_eq!(
+        lookup_callee_effects_for_crate(&raw_bad_tier, Some("foo"), "foo::bar"),
+        CapLookup::Unverified("foo::bar".to_string()),
+        "misspelled override tier must fail closed to Unverified at runtime"
+    );
+
+    // 3. Invalid / typo / bare-parameterized effect tags must NEVER be silently dropped into pure `[]`
+    for bad_tag in ["Nte", "Unverified", "DynamicEffect"] {
+        let bad_eff_toml = format!(
+            r#"
+schema_version = 2
+
+[[crate]]
+name = "foo"
+version = "0.1.0"
+checksum = "ccc"
+default_tier = "tier3_unverified"
+
+[crate.overrides]
+"foo::bar" = {{ tier = "tier2_capability", effects = ["{bad_tag}"] }}
+"#
+        );
+        let p = dir.path().join(format!("bad_eff_{bad_tag}.caps.lock"));
+        std::fs::write(&p, &bad_eff_toml).unwrap();
+        assert!(
+            load_caps_lock(&p).is_err(),
+            "bad effect tag `{bad_tag}` must fail load_caps_lock"
+        );
+        let raw_bad_eff: CapsLock = toml::from_str(&bad_eff_toml).unwrap();
         assert_eq!(
-            compiled.evaluate(krate, dp, &effs),
-            evaluate_function_policy(&policy, krate, dp, &effs),
-            "CompiledPolicy mismatch on {dp}"
+            lookup_callee_effects_for_crate(&raw_bad_eff, Some("foo"), "foo::bar"),
+            CapLookup::Unverified("foo::bar".to_string()),
+            "bad effect tag `{bad_tag}` must fail closed to Unverified at runtime"
         );
     }
+
+    // 4. Legitimate trait-impl override in crate `serde` (e.g. `<alloc::vec::Vec<T> as serde::Serialize>::serialize`)
+    let valid_serde_toml = r#"
+schema_version = 2
+
+[[crate]]
+name = "serde"
+version = "1.0.210"
+checksum = "ddd"
+default_tier = "tier3_unverified"
+
+[crate.overrides]
+"<alloc::vec::Vec<u8> as serde::Serialize>::serialize" = { tier = "tier1_audited_pure", effects = [] }
+"#;
+    let valid_path = dir.path().join("valid_serde.caps.lock");
+    std::fs::write(&valid_path, valid_serde_toml).unwrap();
+    let loaded = load_caps_lock(&valid_path).unwrap();
+    assert_eq!(
+        lookup_callee_effects_for_crate(
+            &loaded,
+            Some("serde"),
+            "<alloc::vec::Vec<u8> as serde::Serialize>::serialize"
+        ),
+        CapLookup::Known(vec![])
+    );
+}
+
+#[test]
+fn policy_rejects_panic_risk_in_allow_deny_and_uses_structured_module_path() {
+    // #9: validate_policy_config rejects PanicRisk in defaults.deny, allow, and deny
+    let mut cfg = PolicyConfig::strict_default();
+    cfg.defaults.deny.push("PanicRisk".to_string());
+    assert!(validate_policy_config(&cfg).is_err());
+
+    let mut cfg2 = PolicyConfig::strict_default();
+    cfg2.modules.insert(
+        "m".to_string(),
+        clarion_schema::ModulePolicy {
+            allow: vec!["PanicRisk".to_string()],
+            deny: vec![],
+            panic_risk: None,
+        },
+    );
+    assert!(validate_policy_config(&cfg2).is_err());
+
+    let mut cfg3 = PolicyConfig::strict_default();
+    cfg3.modules.insert(
+        "m".to_string(),
+        clarion_schema::ModulePolicy {
+            allow: vec![],
+            deny: vec!["PanicRisk".to_string()],
+            panic_risk: None,
+        },
+    );
+    assert!(validate_policy_config(&cfg3).is_err());
+
+    // #5: Local trait impl `<sub::Foo as core::fmt::Display>::fmt` and `<&'a sub::Foo as core::iter::Iterator>::next`
+    // MUST hit `[modules."probe::sub"]` (both via compiler-provided `module_path` AND via def_path fallback)!
+    let policy: PolicyConfig = toml::from_str(
+        r#"
+schema_version = 2
+
+[defaults]
+deny = ["Unsafe", "Ffi", "Net", "Fs", "Process", "Env", "Unverified"]
+panic_risk = "warn"
+
+[modules."probe"]
+allow = ["Fs", "Net"]
+
+[modules."probe::sub"]
+allow = []
+panic_risk = "deny"
+"#,
+    )
+    .unwrap();
+
+    // Using compiler-provided exact module_path (`probe::sub` or relative `sub`)
+    let f_display = evaluate_function_policy_in_module(
+        &policy,
+        "probe",
+        "probe::sub",
+        "<sub::Foo as core::fmt::Display>::fmt",
+        &[Effect::Fs],
+    );
+    assert_eq!(f_display.len(), 1, "local Display impl in sub must NOT inherit crate Fs allowance: {f_display:?}");
+    assert_eq!(f_display[0].severity, Severity::Error);
+    assert_eq!(f_display[0].code, "CL040_EFFECT_MISMATCH");
+
+    // External type trait impl inside `probe::sub`: `<alloc::string::String as sub::MyTrait>::run`
+    let f_ext_ty = evaluate_function_policy_in_module(
+        &policy,
+        "probe",
+        "sub",
+        "<alloc::string::String as sub::MyTrait>::run",
+        &[Effect::Net],
+    );
+    assert_eq!(f_ext_ty.len(), 1, "external-type trait impl in sub must match probe::sub: {f_ext_ty:?}");
+    assert_eq!(f_ext_ty[0].severity, Severity::Error);
+
+    // Fallback evaluate_function_policy also handles `<&'a sub::Foo as Iterator>::next`
+    let f_iter_fallback = evaluate_function_policy(
+        &policy,
+        "probe",
+        "<&'a sub::Foo as core::iter::Iterator>::next",
+        &[Effect::Net],
+    );
+    assert_eq!(
+        f_iter_fallback.len(),
+        1,
+        "lifetime-qualified local trait impl must match probe::sub, got: {f_iter_fallback:?}"
+    );
+    assert_eq!(f_iter_fallback[0].severity, Severity::Error);
+}
+
+#[test]
+fn std_and_rustc_private_tables_close_gaps_and_block_trait_spoofing() {
+    // #6 std completions (no `need_tail` byte filter!)
+    assert_eq!(
+        lookup_builtin_std_effects("std::time::Instant::elapsed"),
+        Some(vec![Effect::Clock])
+    );
+    assert_eq!(
+        lookup_builtin_std_effects("std::os::net::linux_ext::addr::SocketAddrExt::as_abstract_name"),
+        Some(vec![Effect::Net])
+    );
+    assert_eq!(
+        lookup_builtin_std_effects("std::sync::LazyLock::force"),
+        Some(vec![Effect::SharedState])
+    );
+    assert_eq!(
+        lookup_builtin_std_effects("<std::sync::LazyLock<u8> as core::ops::Deref>::deref"),
+        Some(vec![Effect::SharedState])
+    );
+    assert_eq!(
+        lookup_builtin_std_effects("std::sync::Barrier::wait"),
+        Some(vec![Effect::SharedState])
+    );
+    assert_eq!(
+        lookup_builtin_std_effects("std::sync::Condvar::wait"),
+        Some(vec![Effect::SharedState])
+    );
+    assert_eq!(
+        lookup_builtin_std_effects("core::cell::RefCell::borrow_mut"),
+        Some(vec![Effect::SharedState, Effect::PanicRisk])
+    );
+    assert_eq!(
+        lookup_builtin_std_effects("core::cell::RefCell::borrow"),
+        Some(vec![Effect::SharedState, Effect::PanicRisk])
+    );
+    assert_eq!(
+        lookup_builtin_std_effects("core::result::Result::unwrap_err"),
+        Some(vec![Effect::PanicRisk])
+    );
+    assert_eq!(
+        lookup_builtin_std_effects("core::result::Result::expect_err"),
+        Some(vec![Effect::PanicRisk])
+    );
+    assert_eq!(
+        lookup_builtin_std_effects("std::panic::panic_any"),
+        Some(vec![Effect::PanicRisk])
+    );
+    assert_eq!(
+        lookup_builtin_std_effects("std::panic::resume_unwind"),
+        Some(vec![Effect::PanicRisk])
+    );
+    assert_eq!(
+        lookup_builtin_std_effects("alloc::alloc::handle_alloc_error"),
+        Some(vec![Effect::PanicRisk])
+    );
+    // User decision: println! / stdio stays pure (not Fs); thread::spawn is SharedState
+    assert_eq!(
+        lookup_builtin_std_effects("std::io::_print"),
+        Some(vec![])
+    );
+    assert_eq!(
+        lookup_builtin_std_effects("std::thread::spawn"),
+        Some(vec![Effect::SharedState])
+    );
+    // Lifetime-qualified std trait impl
+    assert_eq!(
+        lookup_builtin_std_effects("<&'a std::fs::File as std::io::Read>::read"),
+        Some(vec![Effect::Fs])
+    );
+    // Structured callee_crate prevents non-std crate from ever matching std builtins
+    assert_eq!(
+        lookup_builtin_std_effects_for_crate(Some("evil"), "std::fs::read"),
+        None
+    );
+
+    // #7 rustc_private: block `<evil::X as rustc_driver::Callbacks>` spoofing & catch file_exists
+    assert_eq!(
+        lookup_rustc_private_effects("<evil::X as rustc_driver::Callbacks>::after_analysis"),
+        None,
+        "third-party type implementing rustc_driver::Callbacks must NOT inherit rustc_private privilege"
+    );
+    assert_eq!(
+        lookup_rustc_private_effects_for_crate(
+            Some("evil"),
+            "<evil::X as rustc_driver::Callbacks>::after_analysis"
+        ),
+        None
+    );
+    assert_eq!(
+        lookup_rustc_private_effects("rustc_span::source_map::FileLoader::file_exists"),
+        Some(vec![Effect::Fs])
+    );
+    assert_eq!(
+        lookup_rustc_private_effects(
+            "<rustc_span::source_map::RealFileLoader as rustc_span::source_map::FileLoader>::file_exists"
+        ),
+        Some(vec![Effect::Fs])
+    );
+    assert_eq!(
+        lookup_rustc_private_effects("<&'a rustc_span::Span as core::fmt::Debug>::fmt"),
+        Some(vec![])
+    );
 }
