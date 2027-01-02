@@ -6,9 +6,11 @@ edition.workspace = true
 [dependencies]
 clarion-schema.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 toml.workspace = true
 sha2.workspace = true
 hex.workspace = true
+glob.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -2,36 +2,53 @@
 
 extern crate rustc_abi;
 extern crate rustc_attr_ir;
+extern crate rustc_data_structures;
 extern crate rustc_driver;
 extern crate rustc_hir;
 extern crate rustc_interface;
 extern crate rustc_middle;
+extern crate rustc_session;
 extern crate rustc_span;
 
-use clarion_caps::{CapLookup, load_caps_lock, lookup_callee_effects};
+use clarion_caps::{
+    CapLookup, load_caps_lock, lookup_builtin_std_effects_for_crate,
+    lookup_callee_effects_for_crate,
+};
 use clarion_schema::{
     CapsLock, Diagnostic, DropSite, Effect, FieldOverlay, FunctionOverlay, LocksManifest,
     MacroAudit, OwnershipKind, PanicSite, ParamOverlay, SemanticOverlay, Severity, SpanRange,
     StructOverlay, VerificationStatus,
 };
 use rustc_abi::ExternAbi;
-use rustc_attr_ir::AttributeKind;
 use rustc_attr_ir::Attribute;
+use rustc_attr_ir::AttributeKind;
+use rustc_attr_ir::lang_items::LangItem;
+use rustc_data_structures::steal::Steal;
 use rustc_driver::{Callbacks, Compilation};
+use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{DefId, LocalDefId};
 use rustc_hir::intravisit::{self, Visitor};
-use rustc_hir::{BlockCheckMode, ImplItemKind, ItemKind};
+use rustc_hir::{BlockCheckMode, ConstContext, ImplItemKind, ItemKind, UnsafeSource};
 use rustc_interface::interface::Compiler;
+use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
 use rustc_middle::mir::{AssertKind, Body, Local, TerminatorKind, VarDebugInfoContents};
-use rustc_middle::ty::{self, Ty, TyCtxt, TypingEnv};
+use rustc_middle::traits::{BuiltinImplSource, ImplSource};
+use rustc_middle::ty::{
+    self, GenericArgs, Instance, InstanceKind, ShimKind, Ty, TyCtxt, TypeVisitableExt, TypingEnv,
+    Unnormalized,
+};
+use rustc_middle::util::Providers;
+use rustc_session::Session;
 use rustc_span::hygiene::ExpnKind;
 use rustc_span::{FileName, Span};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 
 struct DefaultCallbacks;
 impl Callbacks for DefaultCallbacks {}
@@ -166,13 +183,133 @@ struct ParsedClarionAttrs {
     lock_id: Option<String>,
 }
 
+/// Original `mir_drops_elaborated_and_const_checked` query provider saved before we
+/// wrap it via `Config::override_queries`.
+type MirDropsProvider = for<'tcx> fn(TyCtxt<'tcx>, LocalDefId) -> &'tcx Steal<Body<'tcx>>;
+static ORIG_MIR_DROPS_PROVIDER: OnceLock<MirDropsProvider> = OnceLock::new();
+
+/// Owned, `'tcx`-free MIR snapshot captured inside `override_queries` BEFORE any downstream
+/// query (such as `optimized_mir`) can steal `mir_drops_elaborated_and_const_checked`.
+/// Requires zero `unsafe` lifetime transmutation.
+#[derive(Debug, Default)]
+struct PreStealMirSnapshot {
+    inline_asm_spans: Vec<Span>,
+    assert_panics: Vec<(Span, &'static str, &'static str)>,
+    call_defs: Vec<(Span, DefId)>,
+    closure_calls: Vec<LocalDefId>,
+    has_fn_ptr_call: bool,
+    drop_dtors: Vec<(Span, Option<String>, String, DefId)>,
+}
+
+thread_local! {
+    static PRE_STEAL_MIR: RefCell<HashMap<LocalDefId, PreStealMirSnapshot>> =
+        RefCell::new(HashMap::new());
+}
+
+fn override_queries(_sess: &Session, providers: &mut Providers) {
+    let orig = providers.queries.mir_drops_elaborated_and_const_checked;
+    let _ = ORIG_MIR_DROPS_PROVIDER.set(orig);
+    providers.queries.mir_drops_elaborated_and_const_checked =
+        clarion_mir_drops_elaborated_and_const_checked;
+}
+
+fn clarion_mir_drops_elaborated_and_const_checked<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    ldid: LocalDefId,
+) -> &'tcx Steal<Body<'tcx>> {
+    let orig = ORIG_MIR_DROPS_PROVIDER
+        .get()
+        .expect("original mir_drops_elaborated_and_const_checked provider not initialized");
+    let steal = orig(tcx, ldid);
+
+    // Const / static / const-fn bodies keep their unoptimized drop-elaborated MIR intact in
+    // `tcx.mir_for_ctfe(ldid)` even after stealing. For non-const bodies, capture a lightweight
+    // owned snapshot right here in case anything steals the body before `after_analysis`.
+    if !steal.is_stolen() && tcx.hir_body_const_context(ldid).is_none() {
+        let body = steal.borrow();
+        if body.tainted_by_errors.is_none() {
+            let mut snap = PreStealMirSnapshot::default();
+            let local_names = build_local_name_map(tcx, ldid, &body);
+            for bb_data in body.basic_blocks.iter() {
+                let term = &bb_data.terminator;
+                let term_span = term.source_info.span;
+                match &term.kind {
+                    TerminatorKind::InlineAsm { .. } => snap.inline_asm_spans.push(term_span),
+                    TerminatorKind::Assert { msg, .. } => {
+                        let (kind, detail) = classify_assert(msg.as_ref());
+                        snap.assert_panics.push((term_span, kind, detail));
+                    }
+                    TerminatorKind::Call { func, args, .. } => {
+                        let func_ty = func.ty(&body.local_decls, tcx);
+                        match func_ty.kind() {
+                            ty::FnDef(callee_did, bound_args) => {
+                                snap.call_defs.push((term_span, callee_did));
+                                for garg in bound_args.skip_binder().iter() {
+                                    if let Some(gty) = garg.as_type() {
+                                        collect_closure_locals(gty, &mut snap.closure_calls);
+                                    }
+                                }
+                                for arg in args {
+                                    let aty = arg.node.ty(&body.local_decls, tcx);
+                                    collect_closure_locals(aty, &mut snap.closure_calls);
+                                }
+                            }
+                            ty::Closure(cl_did, _) => {
+                                if let Some(cl_local) = cl_did.as_local() {
+                                    snap.closure_calls.push(cl_local);
+                                }
+                            }
+                            ty::FnPtr(..) => snap.has_fn_ptr_call = true,
+                            _ => {}
+                        }
+                    }
+                    TerminatorKind::Drop { place, .. } => {
+                        let drop_ty = place.ty(&body.local_decls, tcx).ty;
+                        let var_name = local_names.get(&place.local).cloned();
+                        let mut dtors = Vec::new();
+                        collect_destructors(tcx, drop_ty, &mut dtors, 0);
+                        for (type_name, dtor_did) in dtors {
+                            snap.drop_dtors
+                                .push((term_span, var_name.clone(), type_name, dtor_did));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            PRE_STEAL_MIR.with(|cell| {
+                cell.borrow_mut().insert(ldid, snap);
+            });
+        }
+    }
+
+    steal
+}
+
+fn collect_closure_locals<'tcx>(ty: Ty<'tcx>, out: &mut Vec<LocalDefId>) {
+    match ty.kind() {
+        ty::Closure(did, _) => {
+            if let Some(cl_local) = did.as_local() {
+                out.push(cl_local);
+            }
+        }
+        ty::Ref(_, inner, _) => collect_closure_locals(inner, out),
+        _ => {}
+    }
+}
+
 struct UnsafeBlockFinder {
     found_unsafe: bool,
 }
 
 impl<'tcx> Visitor<'tcx> for UnsafeBlockFinder {
     fn visit_block(&mut self, b: &'tcx rustc_hir::Block<'tcx>) {
-        if matches!(b.rules, BlockCheckMode::UnsafeBlock(_)) {
+        // N4: Only flag `UnsafeSource::UserProvided` (covers both user source and proc-macro /
+        // macro_rules! expanded `unsafe {}` blocks while avoiding `CompilerGenerated` false
+        // positives such as `format_args!` lowering).
+        if matches!(
+            b.rules,
+            BlockCheckMode::UnsafeBlock(UnsafeSource::UserProvided)
+        ) {
             self.found_unsafe = true;
         }
         intravisit::walk_block(self, b);
@@ -193,6 +330,10 @@ fn body_contains_unsafe_block(tcx: TyCtxt<'_>, ldid: LocalDefId) -> bool {
 }
 
 impl Callbacks for ClarionCallbacks {
+    fn config(&mut self, config: &mut rustc_interface::interface::Config) {
+        config.override_queries = Some(override_queries);
+    }
+
     fn after_analysis<'tcx>(&mut self, _compiler: &Compiler, tcx: TyCtxt<'tcx>) -> Compilation {
         let crate_name = tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE).to_string();
         let crate_type = tcx
@@ -285,14 +426,17 @@ impl Callbacks for ClarionCallbacks {
             if !tcx.is_mir_available(ldid.to_def_id()) {
                 continue;
             }
-            let body = tcx.mir_drops_elaborated_and_const_checked(ldid).borrow();
+            if tcx.is_trivial_const(ldid.to_def_id()) {
+                effects_map.insert(ldid, BTreeSet::new());
+                panic_sites_map.insert(ldid, Vec::new());
+                continue;
+            }
+
             let mut local_effects: BTreeSet<Effect> = BTreeSet::new();
             let mut local_panics: Vec<PanicSite> = Vec::new();
 
             // Check unsafe fn header
-            if let rustc_hir::def::DefKind::Fn | rustc_hir::def::DefKind::AssocFn =
-                tcx.def_kind(ldid)
-            {
+            if let DefKind::Fn | DefKind::AssocFn = tcx.def_kind(ldid) {
                 let sig = tcx.fn_sig(ldid).skip_binder();
                 if sig.safety() == rustc_hir::Safety::Unsafe {
                     local_effects.insert(Effect::Unsafe);
@@ -304,166 +448,95 @@ impl Callbacks for ClarionCallbacks {
                 local_effects.insert(Effect::Unsafe);
             }
 
-            let local_names = build_local_name_map(tcx, ldid, &body);
-
-            // Walk all BasicBlocks in elaborated MIR
-            for bb_data in body.basic_blocks.iter() {
-                let term = &bb_data.terminator;
-                let term_span = term.source_info.span;
-
-                match &term.kind {
-                    TerminatorKind::InlineAsm { .. } => {
-                        local_effects.insert(Effect::Unsafe);
-                        overlay.diagnostics.push(Diagnostic {
-                            severity: Severity::Error,
-                            code: "CL010_ESCAPE_HATCH".to_string(),
-                            message: "unapproved `asm!` inline assembly detected".to_string(),
-                            span: span_to_range(tcx, term_span, &self.project_root),
-                        });
-                    }
-                    TerminatorKind::Assert { msg, .. } => {
-                        let (kind, detail) = classify_assert(msg.as_ref());
-                        local_effects.insert(Effect::PanicRisk);
-                        let src_span = term_span.source_callsite();
-                        if let Some(sr) = span_to_range(tcx, src_span, &self.project_root) {
-                            let from_macro = extract_outermost_macro_name(term_span);
-                            local_panics.push(PanicSite {
-                                span: sr,
-                                kind: kind.to_string(),
-                                detail: detail.to_string(),
-                                from_macro,
-                                verification: VerificationStatus::Potential,
-                                range_hint: None,
-                            });
-                        }
-                    }
-                    TerminatorKind::Call { func, args, .. } => {
-                        let func_ty = func.ty(&body.local_decls, tcx);
-                        match func_ty.kind() {
-                            ty::FnDef(callee_did, generic_args) => {
-                                // Check for closure arguments (closure effect polymorphism)
-                                for garg in generic_args.skip_binder().iter() {
-                                    if let Some(gty) = garg.as_type() {
-                                        collect_closure_edges(gty, ldid, &mut call_edges);
-                                    }
-                                }
-                                for arg in args {
-                                    let aty = arg.node.ty(&body.local_decls, tcx);
-                                    collect_closure_edges(aty, ldid, &mut call_edges);
-                                    if let Some(dyn_trait) = find_dynamic_trait(tcx, aty) {
-                                        local_effects.insert(Effect::DynamicEffect(dyn_trait));
-                                    }
-                                }
-
-                                // Detect dynamic dispatch via `dyn Trait` receiver
-                                if tcx.opt_associated_item(callee_did).is_some() {
-                                    if let Some(first_arg) = args.first() {
-                                        let rty = first_arg.node.ty(&body.local_decls, tcx);
-                                        if let Some(dyn_trait) = find_dynamic_trait(tcx, rty) {
-                                            local_effects.insert(Effect::DynamicEffect(dyn_trait));
-                                        }
-                                    }
-                                }
-
-                                if let Some(callee_local) = callee_did.as_local() {
-                                    call_edges.push((ldid, callee_local));
-                                } else {
-                                    let def_path = normalize_def_path(tcx, callee_did);
-                                    match lookup_callee_effects(&caps, &def_path) {
-                                        CapLookup::Known(effs) => {
-                                            let has_panic = effs.contains(&Effect::PanicRisk);
-                                            for e in effs {
-                                                local_effects.insert(e);
-                                            }
-                                            if has_panic {
-                                                if let Some(sr) = span_to_range(
-                                                    tcx,
-                                                    term_span.source_callsite(),
-                                                    &self.project_root,
-                                                ) {
-                                                    let pkind = if def_path.contains("Index::index")
-                                                        || def_path.contains("IndexMut::index_mut")
-                                                        || def_path.ends_with(">::index")
-                                                        || def_path.ends_with(">::index_mut")
-                                                    {
-                                                        "bounds_check"
-                                                    } else {
-                                                        "panicking_call"
-                                                    };
-                                                    local_panics.push(PanicSite {
-                                                        span: sr,
-                                                        kind: pkind.to_string(),
-                                                        detail: format!("calls panicking `{def_path}`"),
-                                                        from_macro: extract_outermost_macro_name(
-                                                            term_span,
-                                                        ),
-                                                        verification: VerificationStatus::Potential,
-                                                        range_hint: None,
-                                                    });
-                                                }
-                                            }
-                                        }
-                                        CapLookup::Unverified(p) => {
-                                            local_effects.insert(Effect::Unverified(p));
-                                        }
-                                    }
-                                }
-                            }
-                            ty::Closure(closure_did, _) => {
-                                if let Some(cl_local) = closure_did.as_local() {
-                                    call_edges.push((ldid, cl_local));
-                                }
-                            }
-                            ty::FnPtr(..) => {
-                                local_effects.insert(Effect::DynamicEffect("fn_ptr".to_string()));
-                            }
-                            _ => {}
-                        }
-                    }
-                    TerminatorKind::Drop { place, .. } => {
-                        let drop_ty = place.ty(&body.local_decls, tcx).ty;
-                        let var_name = local_names.get(&place.local).cloned();
-                        let mut dtors = Vec::new();
-                        collect_destructors(tcx, drop_ty, &mut dtors, 0);
-                        for (type_name, dtor_did) in dtors {
-                            let drop_path = normalize_def_path(tcx, dtor_did);
-                            if let Some(dtor_local) = dtor_did.as_local() {
-                                drop_edges.push(DropEdge {
-                                    caller: ldid,
-                                    dtor_local,
-                                    var_name: var_name.clone(),
-                                    type_name,
-                                    drop_def_path: drop_path,
-                                    span: term_span,
-                                });
-                            } else if let CapLookup::Known(effs) =
-                                lookup_callee_effects(&caps, &drop_path)
-                            {
-                                if !effs.is_empty() {
-                                    for e in &effs {
-                                        local_effects.insert(e.clone());
-                                    }
-                                    ext_drop_sites
-                                        .entry(ldid)
-                                        .or_default()
-                                        .push(ExternalDropSite {
-                                            var_name: var_name.clone(),
-                                            type_name,
-                                            drop_def_path: drop_path,
-                                            span: term_span,
-                                            effects: effs,
-                                        });
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
+            // N1: Never call `.borrow()` on an already-stolen `mir_drops_elaborated_and_const_checked`.
+            // 1. Prefer un-stolen `mir_drops_elaborated_and_const_checked` directly.
+            // 2. For const/static/const_fn whose MIR was stolen into CTFE, read the unoptimized
+            //    `tcx.mir_for_ctfe(ldid)` body.
+            // 3. Otherwise use the owned `PRE_STEAL_MIR` snapshot captured by `override_queries`.
+            // 4. Final fallback: `tcx.optimized_mir(ldid)` (never ICEs).
+            let steal = tcx.mir_drops_elaborated_and_const_checked(ldid);
+            let typing_env = TypingEnv::post_analysis_no_rigid_aliases(tcx, ldid);
+            if !steal.is_stolen() {
+                let body = steal.borrow();
+                if body.tainted_by_errors.is_none() {
+                    scan_mir_body(
+                        tcx,
+                        ldid,
+                        &body,
+                        typing_env,
+                        &caps,
+                        &self.project_root,
+                        &mut overlay.diagnostics,
+                        &mut local_effects,
+                        &mut local_panics,
+                        &mut call_edges,
+                        &mut drop_edges,
+                        &mut ext_drop_sites,
+                    );
+                }
+            } else if matches!(
+                tcx.hir_body_const_context(ldid),
+                Some(ConstContext::Const { .. } | ConstContext::Static(_) | ConstContext::ConstFn)
+            ) {
+                let body = tcx.mir_for_ctfe(ldid);
+                if body.tainted_by_errors.is_none() {
+                    scan_mir_body(
+                        tcx,
+                        ldid,
+                        body,
+                        typing_env,
+                        &caps,
+                        &self.project_root,
+                        &mut overlay.diagnostics,
+                        &mut local_effects,
+                        &mut local_panics,
+                        &mut call_edges,
+                        &mut drop_edges,
+                        &mut ext_drop_sites,
+                    );
+                }
+            } else if let Some(snap) =
+                PRE_STEAL_MIR.with(|cell| cell.borrow_mut().remove(&ldid))
+            {
+                scan_pre_steal_snapshot(
+                    tcx,
+                    ldid,
+                    snap,
+                    &caps,
+                    &self.project_root,
+                    &mut overlay.diagnostics,
+                    &mut local_effects,
+                    &mut local_panics,
+                    &mut call_edges,
+                    &mut drop_edges,
+                    &mut ext_drop_sites,
+                );
+            } else {
+                let body = tcx.optimized_mir(ldid);
+                if body.tainted_by_errors.is_none() {
+                    scan_mir_body(
+                        tcx,
+                        ldid,
+                        body,
+                        typing_env,
+                        &caps,
+                        &self.project_root,
+                        &mut overlay.diagnostics,
+                        &mut local_effects,
+                        &mut local_panics,
+                        &mut call_edges,
+                        &mut drop_edges,
+                        &mut ext_drop_sites,
+                    );
                 }
             }
 
             effects_map.insert(ldid, local_effects);
             panic_sites_map.insert(ldid, local_panics);
         }
+
+        // Clear any leftover snapshots before returning control to rustc.
+        PRE_STEAL_MIR.with(|cell| cell.borrow_mut().clear());
 
         // Pass 4b: Fixed-point effect propagation across call edges and Drop edges
         loop {
@@ -870,6 +943,729 @@ impl Callbacks for ClarionCallbacks {
         }
 
         Compilation::Continue
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_mir_body<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    ldid: LocalDefId,
+    body: &Body<'tcx>,
+    typing_env: TypingEnv<'tcx>,
+    caps: &CapsLock,
+    project_root: &Path,
+    diagnostics: &mut Vec<Diagnostic>,
+    local_effects: &mut BTreeSet<Effect>,
+    local_panics: &mut Vec<PanicSite>,
+    call_edges: &mut Vec<(LocalDefId, LocalDefId)>,
+    drop_edges: &mut Vec<DropEdge>,
+    ext_drop_sites: &mut HashMap<LocalDefId, Vec<ExternalDropSite>>,
+) {
+    let local_names = build_local_name_map(tcx, ldid, body);
+
+    for bb_data in body.basic_blocks.iter() {
+        let term = &bb_data.terminator;
+        let term_span = term.source_info.span;
+
+        match &term.kind {
+            TerminatorKind::InlineAsm { .. } => {
+                local_effects.insert(Effect::Unsafe);
+                diagnostics.push(Diagnostic {
+                    severity: Severity::Error,
+                    code: "CL010_ESCAPE_HATCH".to_string(),
+                    message: "unapproved `asm!` inline assembly detected".to_string(),
+                    span: span_to_range(tcx, term_span, project_root),
+                });
+            }
+            TerminatorKind::Assert { msg, .. } => {
+                let (kind, detail) = classify_assert(msg.as_ref());
+                local_effects.insert(Effect::PanicRisk);
+                let src_span = term_span.source_callsite();
+                if let Some(sr) = span_to_range(tcx, src_span, project_root) {
+                    let from_macro = extract_outermost_macro_name(term_span);
+                    local_panics.push(PanicSite {
+                        span: sr,
+                        kind: kind.to_string(),
+                        detail: detail.to_string(),
+                        from_macro,
+                        verification: VerificationStatus::Potential,
+                        range_hint: None,
+                    });
+                }
+            }
+            TerminatorKind::Call { func, args, .. } => {
+                let func_ty = func.ty(&body.local_decls, tcx);
+                match func_ty.kind() {
+                    ty::FnDef(callee_did, bound_args) => {
+                        let generic_args = tcx.instantiate_bound_regions_with_erased(bound_args);
+
+                        // Check for closure / dyn Trait arguments
+                        for garg in generic_args.iter() {
+                            if let Some(gty) = garg.as_type() {
+                                collect_closure_edges(gty, ldid, call_edges);
+                            }
+                        }
+                        for arg in args {
+                            let aty = arg.node.ty(&body.local_decls, tcx);
+                            collect_closure_edges(aty, ldid, call_edges);
+                            if let Some(dyn_trait) = find_dynamic_trait(tcx, aty) {
+                                local_effects.insert(Effect::DynamicEffect(dyn_trait));
+                            }
+                        }
+
+                        // N2: Resolve trait methods & shims through rustc's own Instance solver
+                        let resolved = if generic_args.has_infer()
+                            || generic_args.has_escaping_bound_vars()
+                        {
+                            Ok(None)
+                        } else {
+                            Instance::try_resolve(tcx, typing_env, callee_did, generic_args)
+                        };
+
+                        match resolved {
+                            Ok(Some(instance)) => match instance.def {
+                                InstanceKind::Item(resolved_did) => {
+                                    if let Some(callee_local) = resolved_did.as_local() {
+                                        call_edges.push((ldid, callee_local));
+                                    } else {
+                                        record_external_call(
+                                            tcx,
+                                            typing_env,
+                                            caps,
+                                            resolved_did,
+                                            Some(instance.args),
+                                            term_span,
+                                            project_root,
+                                            local_effects,
+                                            local_panics,
+                                        );
+                                        resolve_trait_obligations_for_call(
+                                            tcx,
+                                            typing_env,
+                                            caps,
+                                            ldid,
+                                            resolved_did,
+                                            instance.args,
+                                            term_span,
+                                            project_root,
+                                            local_effects,
+                                            local_panics,
+                                            call_edges,
+                                        );
+                                    }
+                                }
+                                InstanceKind::Intrinsic(did)
+                                | InstanceKind::LlvmIntrinsic(did) => {
+                                    record_external_call(
+                                        tcx,
+                                        typing_env,
+                                        caps,
+                                        did,
+                                        None,
+                                        term_span,
+                                        project_root,
+                                        local_effects,
+                                        local_panics,
+                                    );
+                                }
+                                InstanceKind::Virtual(did, _) => {
+                                    let trait_path = tcx
+                                        .trait_of_assoc(did)
+                                        .map(|tid| normalize_def_path(tcx, tid))
+                                        .unwrap_or_else(|| normalize_def_path(tcx, did));
+                                    local_effects.insert(Effect::DynamicEffect(trait_path));
+                                }
+                                InstanceKind::Shim(shim) => match shim {
+                                    ShimKind::ClosureOnce { closure, .. } => {
+                                        if let Some(cl_local) = closure.as_local() {
+                                            call_edges.push((ldid, cl_local));
+                                        } else {
+                                            record_external_call(
+                                                tcx,
+                                                typing_env,
+                                                caps,
+                                                closure,
+                                                None,
+                                                term_span,
+                                                project_root,
+                                                local_effects,
+                                                local_panics,
+                                            );
+                                        }
+                                    }
+                                    ShimKind::FnPtr(..) => {
+                                        local_effects
+                                            .insert(Effect::DynamicEffect("fn_ptr".to_string()));
+                                    }
+                                    ShimKind::VTable(did) | ShimKind::Reify(did, _) => {
+                                        let label = tcx
+                                            .trait_of_assoc(did)
+                                            .map(|tid| normalize_def_path(tcx, tid))
+                                            .unwrap_or_else(|| normalize_def_path(tcx, did));
+                                        local_effects.insert(Effect::DynamicEffect(label));
+                                    }
+                                    ShimKind::ThreadLocal(_) => {
+                                        local_effects.insert(Effect::SharedState);
+                                    }
+                                    ShimKind::DropGlue(_, Some(drop_ty)) => {
+                                        record_drop_effects(
+                                            tcx,
+                                            ldid,
+                                            drop_ty,
+                                            None,
+                                            term_span,
+                                            caps,
+                                            local_effects,
+                                            drop_edges,
+                                            ext_drop_sites,
+                                        );
+                                    }
+                                    ShimKind::ConstructCoroutineInClosure {
+                                        coroutine_closure_def_id,
+                                        ..
+                                    } => {
+                                        if let Some(cl_local) = coroutine_closure_def_id.as_local()
+                                        {
+                                            call_edges.push((ldid, cl_local));
+                                        }
+                                    }
+                                    _ => {}
+                                },
+                            },
+                            Ok(None) | Err(_) => {
+                                // Unmonomorphized generic `T: Trait` call (e.g. `t.fmt(...)` or `f()`):
+                                // NEVER silently treat as pure!
+                                let label = tcx
+                                    .trait_of_assoc(callee_did)
+                                    .map(|tid| normalize_def_path(tcx, tid))
+                                    .unwrap_or_else(|| normalize_def_path(tcx, callee_did));
+                                local_effects.insert(Effect::DynamicEffect(label));
+                            }
+                        }
+                    }
+                    ty::Closure(closure_did, _) => {
+                        if let Some(cl_local) = closure_did.as_local() {
+                            call_edges.push((ldid, cl_local));
+                        }
+                    }
+                    ty::FnPtr(..) => {
+                        local_effects.insert(Effect::DynamicEffect("fn_ptr".to_string()));
+                    }
+                    _ => {}
+                }
+            }
+            TerminatorKind::Drop { place, .. } => {
+                let drop_ty = place.ty(&body.local_decls, tcx).ty;
+                let var_name = local_names.get(&place.local).cloned();
+                record_drop_effects(
+                    tcx,
+                    ldid,
+                    drop_ty,
+                    var_name,
+                    term_span,
+                    caps,
+                    local_effects,
+                    drop_edges,
+                    ext_drop_sites,
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_pre_steal_snapshot<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    ldid: LocalDefId,
+    snap: PreStealMirSnapshot,
+    caps: &CapsLock,
+    project_root: &Path,
+    diagnostics: &mut Vec<Diagnostic>,
+    local_effects: &mut BTreeSet<Effect>,
+    local_panics: &mut Vec<PanicSite>,
+    call_edges: &mut Vec<(LocalDefId, LocalDefId)>,
+    drop_edges: &mut Vec<DropEdge>,
+    ext_drop_sites: &mut HashMap<LocalDefId, Vec<ExternalDropSite>>,
+) {
+    let typing_env = TypingEnv::post_analysis_no_rigid_aliases(tcx, ldid);
+    for span in snap.inline_asm_spans {
+        local_effects.insert(Effect::Unsafe);
+        diagnostics.push(Diagnostic {
+            severity: Severity::Error,
+            code: "CL010_ESCAPE_HATCH".to_string(),
+            message: "unapproved `asm!` inline assembly detected".to_string(),
+            span: span_to_range(tcx, span, project_root),
+        });
+    }
+    for (span, kind, detail) in snap.assert_panics {
+        local_effects.insert(Effect::PanicRisk);
+        if let Some(sr) = span_to_range(tcx, span.source_callsite(), project_root) {
+            local_panics.push(PanicSite {
+                span: sr,
+                kind: kind.to_string(),
+                detail: detail.to_string(),
+                from_macro: extract_outermost_macro_name(span),
+                verification: VerificationStatus::Potential,
+                range_hint: None,
+            });
+        }
+    }
+    for cl_local in snap.closure_calls {
+        call_edges.push((ldid, cl_local));
+    }
+    if snap.has_fn_ptr_call {
+        local_effects.insert(Effect::DynamicEffect("fn_ptr".to_string()));
+    }
+    for (span, callee_did) in snap.call_defs {
+        if let Some(callee_local) = callee_did.as_local() {
+            call_edges.push((ldid, callee_local));
+        } else {
+            record_external_call(
+                tcx,
+                typing_env,
+                caps,
+                callee_did,
+                None,
+                span,
+                project_root,
+                local_effects,
+                local_panics,
+            );
+        }
+    }
+    for (span, var_name, type_name, dtor_did) in snap.drop_dtors {
+        let drop_path = normalize_def_path(tcx, dtor_did);
+        if let Some(dtor_local) = dtor_did.as_local() {
+            drop_edges.push(DropEdge {
+                caller: ldid,
+                dtor_local,
+                var_name,
+                type_name,
+                drop_def_path: drop_path,
+                span,
+            });
+        } else {
+            let dtor_crate = tcx.crate_name(dtor_did.krate);
+            if let CapLookup::Known(effs) =
+                lookup_callee_effects_for_crate(caps, Some(dtor_crate.as_str()), &drop_path)
+            {
+                if !effs.is_empty() {
+                    for e in &effs {
+                        local_effects.insert(e.clone());
+                    }
+                    ext_drop_sites
+                        .entry(ldid)
+                        .or_default()
+                        .push(ExternalDropSite {
+                            var_name,
+                            type_name,
+                            drop_def_path: drop_path,
+                            span,
+                            effects: effs,
+                        });
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_drop_effects<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    caller: LocalDefId,
+    drop_ty: Ty<'tcx>,
+    var_name: Option<String>,
+    term_span: Span,
+    caps: &CapsLock,
+    local_effects: &mut BTreeSet<Effect>,
+    drop_edges: &mut Vec<DropEdge>,
+    ext_drop_sites: &mut HashMap<LocalDefId, Vec<ExternalDropSite>>,
+) {
+    let mut dtors = Vec::new();
+    collect_destructors(tcx, drop_ty, &mut dtors, 0);
+    for (type_name, dtor_did) in dtors {
+        let drop_path = normalize_def_path(tcx, dtor_did);
+        if let Some(dtor_local) = dtor_did.as_local() {
+            drop_edges.push(DropEdge {
+                caller,
+                dtor_local,
+                var_name: var_name.clone(),
+                type_name,
+                drop_def_path: drop_path,
+                span: term_span,
+            });
+        } else {
+            let dtor_crate = tcx.crate_name(dtor_did.krate);
+            if let CapLookup::Known(effs) =
+                lookup_callee_effects_for_crate(caps, Some(dtor_crate.as_str()), &drop_path)
+            {
+                if !effs.is_empty() {
+                    for e in &effs {
+                        local_effects.insert(e.clone());
+                    }
+                    ext_drop_sites
+                        .entry(caller)
+                        .or_default()
+                        .push(ExternalDropSite {
+                            var_name: var_name.clone(),
+                            type_name,
+                            drop_def_path: drop_path,
+                            span: term_span,
+                            effects: effs,
+                        });
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn is_std_family_crate(krate: &str) -> bool {
+    matches!(krate, "core" | "alloc" | "std" | "libc")
+}
+
+fn peel_adt_did<'tcx>(mut ty: Ty<'tcx>) -> Option<DefId> {
+    for _ in 0..8 {
+        match ty.kind() {
+            ty::Ref(_, inner, _) => ty = inner,
+            ty::RawPtr(inner, _) => ty = inner,
+            ty::Adt(adt_def, args) if adt_def.is_box() => {
+                if let Some(inner) = args.types().next() {
+                    ty = inner;
+                } else {
+                    return None;
+                }
+            }
+            ty::Adt(adt_def, _) => return Some(adt_def.did()),
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn record_std_adt_semantic_effects<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    ty: Ty<'tcx>,
+    local_effects: &mut BTreeSet<Effect>,
+) {
+    let Some(adt_did) = peel_adt_did(ty) else {
+        return;
+    };
+    let adt_crate = tcx.crate_name(adt_did.krate);
+    if !is_std_family_crate(adt_crate.as_str()) {
+        return;
+    }
+    let adt_path = normalize_def_path(tcx, adt_did);
+    if let Some(effs) = lookup_builtin_std_effects_for_crate(Some(adt_crate.as_str()), &adt_path) {
+        for e in effs {
+            if e != Effect::PanicRisk {
+                local_effects.insert(e);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_external_call<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    typing_env: TypingEnv<'tcx>,
+    caps: &CapsLock,
+    resolved_did: DefId,
+    instance_args: Option<GenericArgs<'tcx>>,
+    term_span: Span,
+    project_root: &Path,
+    local_effects: &mut BTreeSet<Effect>,
+    local_panics: &mut Vec<PanicSite>,
+) {
+    let callee_crate = tcx.crate_name(resolved_did.krate);
+    let def_path = normalize_def_path(tcx, resolved_did);
+
+    let mut has_panic = false;
+    match lookup_callee_effects_for_crate(caps, Some(callee_crate.as_str()), &def_path) {
+        CapLookup::Known(effs) => {
+            has_panic = effs.contains(&Effect::PanicRisk);
+            for e in effs {
+                local_effects.insert(e);
+            }
+        }
+        CapLookup::Unverified(p) => {
+            local_effects.insert(Effect::Unverified(p));
+        }
+    }
+
+    // N2: Use compiler's `impl_of_assoc` + `type_of(impl_did)` directly to classify concrete
+    // std/core/alloc trait impls (e.g. `<std::fs::File as Read>::read` -> Fs,
+    // `<std::net::TcpStream as Write>::write` -> Net, `<std::sync::LazyLock as Deref>::deref` -> SharedState).
+    if is_std_family_crate(callee_crate.as_str()) {
+        if let Some(impl_did) = tcx.impl_of_assoc(resolved_did) {
+            let impl_ty = if let Some(args) = instance_args {
+                let raw = tcx.type_of(impl_did).instantiate(tcx, args);
+                if raw.has_infer() || raw.has_escaping_bound_vars() {
+                    tcx.type_of(impl_did).skip_binder()
+                } else {
+                    tcx.normalize_erasing_regions(typing_env, raw)
+                }
+            } else {
+                tcx.type_of(impl_did).skip_binder()
+            };
+            record_std_adt_semantic_effects(tcx, impl_ty, local_effects);
+        }
+    }
+
+    // N5: Universal compiler-derived PanicRisk signals on external calls:
+    // - `#[track_caller]` (excluding `core::panic::Location::caller`)
+    // - diverging `!` return type (excluding `std::process::exit`)
+    if matches!(tcx.def_kind(resolved_did), DefKind::Fn | DefKind::AssocFn) {
+        let is_track_caller = tcx
+            .codegen_fn_attrs(resolved_did)
+            .flags
+            .contains(CodegenFnAttrFlags::TRACK_CALLER)
+            && def_path != "core::panic::Location::caller";
+        let is_never = tcx
+            .fn_sig(resolved_did)
+            .skip_binder()
+            .skip_binder()
+            .output()
+            .is_never()
+            && def_path != "std::process::exit";
+        if is_track_caller || is_never {
+            has_panic = true;
+            local_effects.insert(Effect::PanicRisk);
+        }
+    }
+
+    if has_panic {
+        if let Some(sr) = span_to_range(tcx, term_span.source_callsite(), project_root) {
+            let pkind = if def_path.contains("Index::index")
+                || def_path.contains("IndexMut::index_mut")
+                || def_path.ends_with(">::index")
+                || def_path.ends_with(">::index_mut")
+            {
+                "bounds_check"
+            } else {
+                "panicking_call"
+            };
+            local_panics.push(PanicSite {
+                span: sr,
+                kind: pkind.to_string(),
+                detail: format!("calls panicking `{def_path}`"),
+                from_macro: extract_outermost_macro_name(term_span),
+                verification: VerificationStatus::Potential,
+                range_hint: None,
+            });
+        }
+    }
+}
+
+fn trait_has_callable_methods(tcx: TyCtxt<'_>, trait_did: DefId) -> bool {
+    tcx.associated_items(trait_did)
+        .in_definition_order()
+        .any(|item| item.is_fn())
+}
+
+/// Resolve trait obligations on an external generic / default-method call (such as
+/// `ToString::to_string::<Foo>`, `Iterator::count::<&Foo>`, `Write::write_all::<TcpStream>`,
+/// `Argument::new_display::<T>`) via rustc's own `codegen_select_candidate`.
+#[allow(clippy::too_many_arguments)]
+fn resolve_trait_obligations_for_call<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    typing_env: TypingEnv<'tcx>,
+    caps: &CapsLock,
+    caller_ldid: LocalDefId,
+    resolved_did: DefId,
+    instance_args: GenericArgs<'tcx>,
+    term_span: Span,
+    project_root: &Path,
+    local_effects: &mut BTreeSet<Effect>,
+    local_panics: &mut Vec<PanicSite>,
+    call_edges: &mut Vec<(LocalDefId, LocalDefId)>,
+) {
+    if instance_args.is_empty()
+        || instance_args.has_infer()
+        || instance_args.has_escaping_bound_vars()
+    {
+        return;
+    }
+
+    let mut visited: HashSet<ty::TraitRef<'tcx>> = HashSet::new();
+
+    // 1. If `resolved_did` is a default method on a trait (e.g. `std::io::Write::write_all`,
+    //    `core::iter::Iterator::count`), resolve `Self: Trait` directly!
+    if let Some(trait_did) = tcx.trait_of_assoc(resolved_did) {
+        let trait_ref = ty::TraitRef::from_assoc(tcx, trait_did, instance_args);
+        resolve_single_trait_obligation(
+            tcx,
+            typing_env,
+            caps,
+            caller_ldid,
+            trait_ref,
+            term_span,
+            project_root,
+            local_effects,
+            local_panics,
+            call_edges,
+            &mut visited,
+            0,
+        );
+    }
+
+    // 2. Resolve trait clauses declared on `resolved_did` (and its parent impl/trait,
+    //    e.g. `impl<T: Display + ?Sized> ToString for T` or `Argument::new_display<T: Display>`).
+    let predicates = tcx.clauses_of(resolved_did).instantiate(tcx, instance_args);
+    for (clause, _) in predicates {
+        let kind = clause.kind().skip_normalization();
+        if let ty::ClauseKind::Trait(trait_pred) = kind.skip_binder() {
+            let trait_ref = tcx.instantiate_bound_regions_with_erased(kind.rebind(trait_pred.trait_ref));
+            resolve_single_trait_obligation(
+                tcx,
+                typing_env,
+                caps,
+                caller_ldid,
+                trait_ref,
+                term_span,
+                project_root,
+                local_effects,
+                local_panics,
+                call_edges,
+                &mut visited,
+                0,
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_single_trait_obligation<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    typing_env: TypingEnv<'tcx>,
+    caps: &CapsLock,
+    caller_ldid: LocalDefId,
+    raw_trait_ref: ty::TraitRef<'tcx>,
+    term_span: Span,
+    project_root: &Path,
+    local_effects: &mut BTreeSet<Effect>,
+    local_panics: &mut Vec<PanicSite>,
+    call_edges: &mut Vec<(LocalDefId, LocalDefId)>,
+    visited: &mut HashSet<ty::TraitRef<'tcx>>,
+    depth: usize,
+) {
+    if depth > 4 {
+        return;
+    }
+    let trait_ref = tcx.erase_and_anonymize_regions(raw_trait_ref);
+    if trait_ref.has_infer() || trait_ref.has_escaping_bound_vars() {
+        return;
+    }
+    let trait_did = trait_ref.def_id;
+    // Skip `Drop` (handled by `TerminatorKind::Drop`) and marker traits with zero methods
+    // (`Sized`, `Copy`, `Send`, `Sync`, `Unpin`, `Freeze`, `CoerceUnsized`, etc.).
+    if tcx.is_lang_item(trait_did, LangItem::Drop) || !trait_has_callable_methods(tcx, trait_did) {
+        return;
+    }
+    if !visited.insert(trait_ref) {
+        return;
+    }
+
+    let normalized_ref = tcx.normalize_erasing_regions(typing_env, Unnormalized::new_wip(trait_ref));
+    if normalized_ref.has_infer() || normalized_ref.has_escaping_bound_vars() {
+        return;
+    }
+
+    match tcx.codegen_select_candidate(typing_env.as_query_input(normalized_ref)) {
+        Ok(ImplSource::UserDefined(impl_data)) => {
+            let impl_did = impl_data.impl_def_id;
+            if impl_did.is_local() {
+                for item in tcx.associated_items(impl_did).in_definition_order() {
+                    if item.is_fn() {
+                        if let Some(local_fn) = item.def_id.as_local() {
+                            call_edges.push((caller_ldid, local_fn));
+                        }
+                    }
+                }
+            } else {
+                let impl_crate = tcx.crate_name(impl_did.krate);
+                let impl_self_raw = tcx.type_of(impl_did).instantiate(tcx, impl_data.args);
+                if !impl_self_raw.has_infer() && !impl_self_raw.has_escaping_bound_vars() {
+                    let impl_self_ty = tcx.normalize_erasing_regions(typing_env, impl_self_raw);
+                    record_std_adt_semantic_effects(tcx, impl_self_ty, local_effects);
+                }
+
+                // For external third-party trait impls (outside std/core/alloc/libc), audit
+                // their implemented methods via `caps.lock` so unverified impls cannot hide.
+                if !is_std_family_crate(impl_crate.as_str()) {
+                    for item in tcx.associated_items(impl_did).in_definition_order() {
+                        if item.is_fn() {
+                            record_external_call(
+                                tcx,
+                                typing_env,
+                                caps,
+                                item.def_id,
+                                None,
+                                term_span,
+                                project_root,
+                                local_effects,
+                                local_panics,
+                            );
+                        }
+                    }
+                }
+
+                // Recurse into blanket impl predicates (e.g. `impl<W: Write> Write for &mut W`
+                // or `impl<T: Display> Display for &T` or `impl<I: Iterator> Iterator for Map<I, F>`).
+                if !impl_data.args.has_infer() && !impl_data.args.has_escaping_bound_vars() {
+                    let nested_preds = tcx.clauses_of(impl_did).instantiate(tcx, impl_data.args);
+                    for (clause, _) in nested_preds {
+                        let kind = clause.kind().skip_normalization();
+                        if let ty::ClauseKind::Trait(nested_pred) = kind.skip_binder() {
+                            let nested_ref = tcx.instantiate_bound_regions_with_erased(
+                                kind.rebind(nested_pred.trait_ref),
+                            );
+                            resolve_single_trait_obligation(
+                                tcx,
+                                typing_env,
+                                caps,
+                                caller_ldid,
+                                nested_ref,
+                                term_span,
+                                project_root,
+                                local_effects,
+                                local_panics,
+                                call_edges,
+                                visited,
+                                depth + 1,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        Ok(ImplSource::Param(_)) => {
+            // Unmonomorphized generic `T: Trait` -> mark DynamicEffect(Trait), never pure!
+            local_effects.insert(Effect::DynamicEffect(normalize_def_path(tcx, trait_did)));
+        }
+        Ok(ImplSource::Builtin(BuiltinImplSource::Object(_), _)) => {
+            local_effects.insert(Effect::DynamicEffect(normalize_def_path(tcx, trait_did)));
+        }
+        Ok(ImplSource::Builtin(_, _)) => {
+            let self_ty = normalized_ref.self_ty();
+            match self_ty.kind() {
+                ty::Closure(cl_did, _) => {
+                    if let Some(cl_local) = cl_did.as_local() {
+                        call_edges.push((caller_ldid, cl_local));
+                    }
+                }
+                ty::FnPtr(..) => {
+                    local_effects.insert(Effect::DynamicEffect("fn_ptr".to_string()));
+                }
+                _ => {}
+            }
+        }
+        Err(_) => {
+            if normalized_ref.has_param() {
+                local_effects.insert(Effect::DynamicEffect(normalize_def_path(tcx, trait_did)));
+            }
+        }
     }
 }
 

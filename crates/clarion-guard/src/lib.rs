@@ -1,6 +1,7 @@
 use clarion_schema::{
     ApprovedBuildScript, ApprovedProcMacro, ManifestHashes, PolicyLock, SCHEMA_VERSION,
 };
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, File};
@@ -8,17 +9,27 @@ use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-use std::sync::mpsc;
+/// Reusable streaming buffer size for single-file SHA-256 hashing (64 KiB constant buffer).
+const FILE_HASH_BUF_SIZE: usize = 64 * 1024;
 
-/// Reusable streaming buffer size for single-file SHA-256 hashing (16 KiB fits in L1d).
-const FILE_HASH_BUF_SIZE: usize = 16 * 1024;
-
-/// File-count threshold above which `sha256_crate_sources` pipelines file reads on a
-/// dedicated reader thread while the caller thread saturates SHA-NI on the main core.
-const PIPELINE_FILE_THRESHOLD: usize = 32;
-/// Target slab size (< 128 KiB glibc `M_MMAP_THRESHOLD` to stay in heap arena + L2 cache).
-const PIPELINE_SLAB_TARGET: usize = 96 * 1024;
-const PIPELINE_SLAB_CAP: usize = 112 * 1024;
+/// Explicit environment variable allowlist forwarded into the `bwrap` sandbox after `--clearenv`.
+/// All other host variables (e.g. `CARGO_REGISTRY_TOKEN`, `NPM_TOKEN`, `AWS_*`, `GITHUB_TOKEN`)
+/// are stripped by default.
+const SANDBOX_ENV_ALLOWLIST: [&str; 13] = [
+    "PATH",
+    "HOME",
+    "USER",
+    "LANG",
+    "LC_ALL",
+    "TERM",
+    "TMPDIR",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    "RUSTC",
+    "RUSTFLAGS",
+    "RUST_BACKTRACE",
+    "CARGO_TERM_COLOR",
+];
 
 /// Lock, policy, and Cargo configuration files protected against unreviewed drift
 /// relative to `--base-ref` in CI / `--agent` mode.
@@ -124,79 +135,85 @@ fn rust_toolchain_candidates(project_root: &Path) -> [PathBuf; 2] {
     ]
 }
 
-/// Collect `(normalized_rel_path, full_path)` for every `.rs` file and `Cargo.toml`
-/// under `crate_dir` without redundant `stat()` syscalls (uses kernel `d_type` via
-/// `DirEntry::file_type()`, falling back to `metadata()` only for symlinks).
+/// Collect `(normalized_rel_path, full_path)` for EVERY regular file under `crate_dir`
+/// (excluding `target/` and `.git/`), following symlinks with cycle detection and failing
+/// closed on any I/O error, unreadable entry, or broken symlink.
+///
+/// Uses `DirEntry::file_type()` to avoid redundant `stat()` syscalls on ordinary entries,
+/// calling `fs::metadata()` only to resolve symlinks.
+///
+/// # Security boundary
+/// Hashing the crate directory covers all files located inside `crate_dir` (including
+/// `include_str!` / `include_bytes!` payloads such as `.txt`, `.json`, or `.bin`), but
+/// cannot statically discover out-of-crate paths such as `include_str!("../../outside")`.
+/// Those out-of-crate reads must be closed jointly by the OS sandbox (`bwrap`) and Stage 0
+/// rustc dep-info (`.d`) verification.
 fn collect_crate_source_files(crate_dir: &Path) -> Result<Vec<(String, PathBuf)>, String> {
+    let canon_root = fs::canonicalize(crate_dir)
+        .map_err(|e| format!("failed to canonicalize crate dir {}: {e}", crate_dir.display()))?;
     let mut out = Vec::new();
     let mut stack: Vec<(PathBuf, String)> = vec![(crate_dir.to_path_buf(), String::new())];
-    let mut visited_symlink_dirs: Option<HashSet<PathBuf>> = None;
+    let mut visited_dirs: HashSet<PathBuf> = HashSet::from([canon_root]);
 
     while let Some((dir, rel_prefix)) = stack.pop() {
-        let rd = match fs::read_dir(&dir) {
-            Ok(rd) => rd,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(format!("failed to read dir {}: {e}", dir.display())),
-        };
-        for entry in rd {
-            let entry = match entry {
-                Ok(de) => de,
-                Err(_) => continue,
-            };
+        let rd = fs::read_dir(&dir)
+            .map_err(|e| format!("failed to read dir {}: {e}", dir.display()))?;
+        for entry_res in rd {
+            let entry = entry_res
+                .map_err(|e| format!("failed to read dir entry in {}: {e}", dir.display()))?;
             let os_name = entry.file_name();
             let name = os_name.to_string_lossy();
             if name == "target" || name == ".git" {
                 continue;
             }
-            let ft = match entry.file_type() {
-                Ok(ft) => ft,
-                Err(_) => continue,
-            };
             let path = entry.path();
+            let ft = entry
+                .file_type()
+                .map_err(|e| format!("failed to inspect file type of {}: {e}", path.display()))?;
 
             let (is_dir, is_file) = if ft.is_dir() {
                 (true, false)
             } else if ft.is_file() {
                 (false, true)
             } else if ft.is_symlink() {
-                match fs::metadata(&path) {
-                    Ok(meta) if meta.is_dir() => {
-                        let canonical =
-                            fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-                        let seen = visited_symlink_dirs.get_or_insert_with(HashSet::new);
-                        if !seen.insert(canonical) {
-                            continue;
-                        }
-                        (true, false)
+                let meta = fs::metadata(&path)
+                    .map_err(|e| format!("failed to follow symlink {}: {e}", path.display()))?;
+                if meta.is_dir() {
+                    let canonical = fs::canonicalize(&path).map_err(|e| {
+                        format!("failed to canonicalize symlink dir {}: {e}", path.display())
+                    })?;
+                    if !visited_dirs.insert(canonical) {
+                        continue;
                     }
-                    Ok(meta) => (false, meta.is_file()),
-                    Err(_) => (false, false),
+                    (true, false)
+                } else if meta.is_file() {
+                    (false, true)
+                } else {
+                    return Err(format!(
+                        "unsupported special file behind symlink {}",
+                        path.display()
+                    ));
                 }
             } else {
-                (false, false)
+                return Err(format!(
+                    "unsupported special file {} inside crate directory",
+                    path.display()
+                ));
+            };
+
+            let rel = if rel_prefix.is_empty() {
+                name.into_owned()
+            } else {
+                let mut s = String::with_capacity(rel_prefix.len() + 1 + name.len());
+                s.push_str(&rel_prefix);
+                s.push('/');
+                s.push_str(&name);
+                s
             };
 
             if is_dir {
-                let next_prefix = if rel_prefix.is_empty() {
-                    name.into_owned()
-                } else {
-                    let mut s = String::with_capacity(rel_prefix.len() + 1 + name.len());
-                    s.push_str(&rel_prefix);
-                    s.push('/');
-                    s.push_str(&name);
-                    s
-                };
-                stack.push((path, next_prefix));
-            } else if is_file && (name == "Cargo.toml" || name.ends_with(".rs")) {
-                let rel = if rel_prefix.is_empty() {
-                    name.into_owned()
-                } else {
-                    let mut s = String::with_capacity(rel_prefix.len() + 1 + name.len());
-                    s.push_str(&rel_prefix);
-                    s.push('/');
-                    s.push_str(&name);
-                    s
-                };
+                stack.push((path, rel));
+            } else if is_file {
                 out.push((rel, path));
             }
         }
@@ -220,81 +237,9 @@ fn hash_crate_sources_sequential(files: &[(String, PathBuf)]) -> Result<String, 
     Ok(hex::encode(hasher.finalize()))
 }
 
-/// Lock-free 1-reader + 1-hasher FIFO double-buffered pipeline.
-/// Keeps recycled slabs below glibc's 128 KiB `mmap` threshold and inside L2 cache,
-/// overlapping VFS `open`/`read`/`close` syscalls with SHA-NI hashing while preserving
-/// the exact sequential SHA-256 stream digest.
-fn hash_crate_sources_pipelined(files: &[(String, PathBuf)]) -> Result<String, String> {
-    let (data_tx, data_rx) = mpsc::sync_channel::<Result<Vec<u8>, String>>(4);
-    let (free_tx, free_rx) = mpsc::sync_channel::<Vec<u8>>(4);
-    for _ in 0..4 {
-        let _ = free_tx.send(Vec::with_capacity(PIPELINE_SLAB_CAP));
-    }
-
-    std::thread::scope(|s| {
-        s.spawn(move || {
-            let mut rbuf = [0u8; 32 * 1024];
-            let mut slab = free_rx
-                .recv()
-                .unwrap_or_else(|_| Vec::with_capacity(PIPELINE_SLAB_CAP));
-            slab.clear();
-
-            for (rel, full_path) in files {
-                slab.extend_from_slice(rel.as_bytes());
-                slab.push(0);
-                match File::open(full_path) {
-                    Ok(mut f) => loop {
-                        match f.read(&mut rbuf) {
-                            Ok(0) => break,
-                            Ok(n) => slab.extend_from_slice(&rbuf[..n]),
-                            Err(e) => {
-                                let _ = data_tx.send(Err(format!("failed to read {rel}: {e}")));
-                                return;
-                            }
-                        }
-                    },
-                    Err(e) => {
-                        let _ = data_tx.send(Err(format!("failed to read {rel}: {e}")));
-                        return;
-                    }
-                }
-                slab.push(0);
-
-                if slab.len() >= PIPELINE_SLAB_TARGET {
-                    if data_tx.send(Ok(slab)).is_err() {
-                        return;
-                    }
-                    slab = match free_rx.recv() {
-                        Ok(mut b) => {
-                            b.clear();
-                            b
-                        }
-                        Err(_) => return,
-                    };
-                }
-            }
-            if !slab.is_empty() {
-                let _ = data_tx.send(Ok(slab));
-            }
-        });
-
-        let mut hasher = Sha256::new();
-        for msg in data_rx {
-            let slab = msg?;
-            hasher.update(&slab);
-            let _ = free_tx.try_send(slab);
-        }
-        Ok(hex::encode(hasher.finalize()))
-    })
-}
-
 pub fn sha256_crate_sources(crate_dir: &Path) -> Result<String, String> {
     let files = collect_crate_source_files(crate_dir)?;
-    if files.len() >= PIPELINE_FILE_THRESHOLD {
-        hash_crate_sources_pipelined(&files)
-    } else {
-        hash_crate_sources_sequential(&files)
-    }
+    hash_crate_sources_sequential(&files)
 }
 
 // ---------------------------------------------------------------------------
@@ -390,245 +335,139 @@ fn project_relative_dir(
         .map(lexical_normalize)
 }
 
-/// Match a single path segment against a glob pattern supporting `*`, `?`, and `[...]`.
-/// Iterative O(N*M) worst-case, O(N) typical, no recursion.
-fn glob_match_segment(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
-    let (mut pi, mut ti) = (0usize, 0usize);
-    let mut star_pi: Option<usize> = None;
-    let mut star_ti: usize = 0;
-
-    while ti < t.len() {
-        if pi < p.len() && p[pi] == '*' {
-            star_pi = Some(pi);
-            star_ti = ti;
-            pi += 1;
-        } else if pi < p.len() && p[pi] == '?' {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == '[' {
-            if let Some((matched, next_pi)) = match_char_class(&p, pi, t[ti]) {
-                if matched {
-                    pi = next_pi;
-                    ti += 1;
-                } else if let Some(sp) = star_pi {
-                    star_ti += 1;
-                    ti = star_ti;
-                    pi = sp + 1;
-                } else {
-                    return false;
-                }
-            } else if p[pi] == t[ti] {
-                pi += 1;
-                ti += 1;
-            } else if let Some(sp) = star_pi {
-                star_ti += 1;
-                ti = star_ti;
-                pi = sp + 1;
-            } else {
-                return false;
-            }
-        } else if pi < p.len() && p[pi] == t[ti] {
-            pi += 1;
-            ti += 1;
-        } else if let Some(sp) = star_pi {
-            star_ti += 1;
-            ti = star_ti;
-            pi = sp + 1;
-        } else {
-            return false;
-        }
-    }
-    while pi < p.len() && p[pi] == '*' {
-        pi += 1;
-    }
-    pi == p.len()
-}
-
-fn match_char_class(p: &[char], start: usize, ch: char) -> Option<(bool, usize)> {
-    let mut i = start + 1;
-    if i >= p.len() {
-        return None;
-    }
-    let negate = p[i] == '!' || p[i] == '^';
-    if negate {
-        i += 1;
-    }
-    let mut matched = false;
-    let first = i;
-    while i < p.len() {
-        if p[i] == ']' && i > first {
-            return Some((if negate { !matched } else { matched }, i + 1));
-        }
-        if i + 2 < p.len() && p[i + 1] == '-' && p[i + 2] != ']' {
-            if ch >= p[i] && ch <= p[i + 2] {
-                matched = true;
-            }
-            i += 3;
-        } else {
-            if ch == p[i] {
-                matched = true;
-            }
-            i += 1;
-        }
-    }
-    None
-}
-
 fn has_glob_meta(pattern: &str) -> bool {
     pattern.contains('*') || pattern.contains('?') || pattern.contains('[')
 }
 
-/// Match a normalized `/`-separated relative path against an `exclude` pattern
-/// (prefix match or glob match, mirroring Cargo workspace exclude rules).
-fn is_excluded(rel_slash: &str, excludes: &[String]) -> bool {
-    for raw_ex in excludes {
-        let ex = raw_ex.trim_matches('/');
-        if ex.is_empty() {
-            continue;
-        }
-        if rel_slash == ex {
-            return true;
-        }
-        if rel_slash.starts_with(ex) && rel_slash.as_bytes().get(ex.len()) == Some(&b'/') {
-            return true;
-        }
-        if has_glob_meta(ex) {
-            let ex_segs: Vec<&str> = ex.split('/').collect();
-            let rel_segs: Vec<&str> = rel_slash.split('/').collect();
-            if ex_segs.len() <= rel_segs.len()
-                && ex_segs
-                    .iter()
-                    .zip(rel_segs.iter())
-                    .all(|(p, s)| glob_match_segment(p, s))
-            {
-                return true;
-            }
-        }
-    }
-    false
+/// Match a normalized workspace-relative path against `[workspace].exclude` entries.
+///
+/// Mirrors Cargo's exact semantics: `exclude` entries are literal paths (NOT globs);
+/// a member is excluded iff its path equals an exclude path or is nested under it.
+fn is_excluded(rel_path: &Path, excludes: &[PathBuf]) -> bool {
+    excludes
+        .iter()
+        .any(|ex| !ex.as_os_str().is_empty() && (rel_path == ex || rel_path.starts_with(ex)))
+}
+
+fn contains_git_component(path: &Path) -> bool {
+    path.components()
+        .any(|c| matches!(c, Component::Normal(seg) if seg == ".git"))
 }
 
 /// Expand a single `[workspace].members` entry (literal path or glob pattern) under
-/// `ws_root`, skipping dot-directories, `target`, `.git`, and excluded paths.
+/// `ws_root` using the same `glob` crate and default `MatchOptions` (`require_literal_leading_dot: false`)
+/// that Cargo uses:
+/// - Explicit literal members are NEVER filtered by `[workspace].exclude`.
+/// - Glob members match hidden dot-directories (e.g. `crates/.evil`) and directories named
+///   `target` (e.g. `crates/target`), skipping only `.git` and literal `[workspace].exclude` paths.
 fn expand_workspace_member_pattern(
     ws_root: &Path,
     pattern: &str,
-    excludes: &[String],
+    excludes: &[PathBuf],
     out: &mut BTreeSet<PathBuf>,
-) {
+) -> Result<(), String> {
     let trimmed = pattern.trim_matches('/');
     if trimmed.is_empty() {
-        return;
+        return Ok(());
     }
     if !has_glob_meta(trimmed) {
-        let rel_norm = path_to_slash_string(&lexical_normalize(Path::new(trimmed)));
-        if !is_excluded(&rel_norm, excludes) {
-            let dir = ws_root.join(trimmed);
-            if dir.exists() {
-                out.insert(dir);
-            }
-        }
-        return;
-    }
-
-    let segments: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
-    let mut current: Vec<(PathBuf, String)> = vec![(ws_root.to_path_buf(), String::new())];
-
-    for seg in segments {
-        let mut next = Vec::new();
-        if seg == "**" {
-            // Zero-or-more nested directory descent
-            let mut queue = current;
-            let mut seen = HashSet::new();
-            while let Some((dir, rel)) = queue.pop() {
-                if !seen.insert(dir.clone()) {
-                    continue;
-                }
-                if !rel.is_empty() && is_excluded(&rel, excludes) {
-                    continue;
-                }
-                next.push((dir.clone(), rel.clone()));
-                if let Ok(rd) = fs::read_dir(&dir) {
-                    for entry in rd.flatten() {
-                        let name = entry.file_name().to_string_lossy().into_owned();
-                        if name.starts_with('.') || name == "target" {
-                            continue;
-                        }
-                        if entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
-                            let child_rel = if rel.is_empty() {
-                                name.clone()
-                            } else {
-                                format!("{rel}/{name}")
-                            };
-                            if !is_excluded(&child_rel, excludes) {
-                                queue.push((entry.path(), child_rel));
-                            }
-                        }
-                    }
-                }
-            }
-        } else if !has_glob_meta(seg) {
-            for (dir, rel) in current {
-                let child = dir.join(seg);
-                let child_rel = if rel.is_empty() {
-                    seg.to_string()
-                } else {
-                    format!("{rel}/{seg}")
-                };
-                if !is_excluded(&child_rel, excludes) && child.is_dir() {
-                    next.push((child, child_rel));
-                }
-            }
-        } else {
-            for (dir, rel) in current {
-                let Ok(rd) = fs::read_dir(&dir) else {
-                    continue;
-                };
-                for entry in rd.flatten() {
-                    let name = entry.file_name().to_string_lossy().into_owned();
-                    if name.starts_with('.') || name == "target" {
-                        continue;
-                    }
-                    if !glob_match_segment(seg, &name) {
-                        continue;
-                    }
-                    let is_dir = entry
-                        .file_type()
-                        .map(|ft| {
-                            ft.is_dir()
-                                || (ft.is_symlink()
-                                    && fs::metadata(entry.path())
-                                        .map(|m| m.is_dir())
-                                        .unwrap_or(false))
-                        })
-                        .unwrap_or(false);
-                    if !is_dir {
-                        continue;
-                    }
-                    let child_rel = if rel.is_empty() {
-                        name
-                    } else {
-                        format!("{rel}/{name}")
-                    };
-                    if !is_excluded(&child_rel, excludes) {
-                        next.push((entry.path(), child_rel));
-                    }
-                }
-            }
-        }
-        current = next;
-        if current.is_empty() {
-            break;
-        }
-    }
-
-    for (dir, rel) in current {
-        if !is_excluded(&rel, excludes) && dir.join("Cargo.toml").is_file() {
+        let dir = ws_root.join(trimmed);
+        if dir.exists() {
             out.insert(dir);
         }
+        return Ok(());
     }
+
+    let full_pattern = ws_root.join(trimmed);
+    let full_pattern_str = full_pattern.to_str().ok_or_else(|| {
+        format!(
+            "non-UTF-8 workspace member glob pattern '{}'",
+            full_pattern.display()
+        )
+    })?;
+    let paths = glob::glob_with(full_pattern_str, glob::MatchOptions::new()).map_err(|e| {
+        format!("invalid workspace member glob pattern '{pattern}': {e}")
+    })?;
+
+    for entry_res in paths {
+        let matched = entry_res.map_err(|e| {
+            format!("failed while expanding workspace member glob '{pattern}': {e}")
+        })?;
+        let rel = match matched.strip_prefix(ws_root) {
+            Ok(r) => lexical_normalize(r),
+            Err(_) => lexical_normalize(&matched),
+        };
+        if contains_git_component(&rel) {
+            continue;
+        }
+        if is_excluded(&rel, excludes) {
+            continue;
+        }
+        if matched.is_dir() && matched.join("Cargo.toml").is_file() {
+            out.insert(matched);
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Deserialize)]
+struct CargoMetadataOutput {
+    #[serde(default)]
+    packages: Vec<CargoMetadataPackage>,
+    #[serde(default)]
+    workspace_members: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CargoMetadataPackage {
+    id: String,
+    manifest_path: PathBuf,
+}
+
+/// Invoke `cargo metadata --no-deps --offline --format-version 1` to obtain Cargo's
+/// ground-truth set of canonical workspace member `Cargo.toml` paths without running
+/// any `build.rs` or `proc-macro`.
+fn cargo_metadata_workspace_manifests(project_root: &Path) -> Result<BTreeSet<PathBuf>, String> {
+    let manifest_path = project_root.join("Cargo.toml");
+    let cargo_bin = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let out = Command::new(cargo_bin)
+        .args([
+            "metadata",
+            "--no-deps",
+            "--offline",
+            "--format-version",
+            "1",
+            "--manifest-path",
+        ])
+        .arg(&manifest_path)
+        .env("CARGO_NET_OFFLINE", "true")
+        .output()
+        .map_err(|e| format!("failed to execute cargo metadata: {e}"))?;
+
+    if !out.status.success() {
+        return Err(format!(
+            "cargo metadata --no-deps --offline failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+
+    let parsed: CargoMetadataOutput = serde_json::from_slice(&out.stdout)
+        .map_err(|e| format!("failed to parse cargo metadata JSON: {e}"))?;
+    let member_ids: HashSet<&str> = parsed
+        .workspace_members
+        .iter()
+        .map(String::as_str)
+        .collect();
+
+    let mut manifests = BTreeSet::new();
+    for pkg in parsed.packages {
+        if member_ids.contains(pkg.id.as_str()) {
+            let canon = fs::canonicalize(&pkg.manifest_path)
+                .unwrap_or_else(|_| lexical_normalize(&pkg.manifest_path));
+            manifests.insert(canon);
+        }
+    }
+    Ok(manifests)
 }
 
 // ---------------------------------------------------------------------------
@@ -654,6 +493,8 @@ struct ScannedPathDep {
 struct StaticScanResult {
     root_cargo_toml_sha256: String,
     member_cargo_tomls: BTreeMap<String, String>,
+    visited_manifests: BTreeSet<PathBuf>,
+    explicit_ws_member_manifests: BTreeSet<PathBuf>,
     crates: Vec<ScannedCrateInfo>,
     path_deps: Vec<ScannedPathDep>,
     git_deps: Vec<String>,
@@ -798,6 +639,9 @@ fn inspect_crate_manifest(
 
     // Single-pass: hash the raw bytes once and parse TOML from the exact same buffer.
     let manifest_hash = sha256_bytes(&bytes);
+    let canon_manifest =
+        fs::canonicalize(&manifest_path).unwrap_or_else(|_| lexical_normalize(&manifest_path));
+    result.visited_manifests.insert(canon_manifest);
     let rel_dir = project_relative_dir(project_root, canon_root, crate_dir, &canonical);
     let owner_rel = rel_dir
         .as_deref()
@@ -935,14 +779,15 @@ fn inspect_crate_manifest(
         }
     }
 
-    // 4. [workspace].members (literal + glob expansion, honoring [workspace].exclude)
+    // 4. [workspace].members (literal + glob expansion, honoring Cargo's literal [workspace].exclude)
     if let Some(ws) = val.get("workspace").and_then(|w| w.as_table()) {
-        let excludes: Vec<String> = ws
+        let excludes: Vec<PathBuf> = ws
             .get("exclude")
             .and_then(|e| e.as_array())
             .map(|arr| {
                 arr.iter()
-                    .filter_map(|v| v.as_str().map(ToString::to_string))
+                    .filter_map(|v| v.as_str())
+                    .map(|s| lexical_normalize(Path::new(s.trim_matches('/'))))
                     .collect()
             })
             .unwrap_or_default();
@@ -951,10 +796,23 @@ fn inspect_crate_manifest(
             let mut member_dirs = BTreeSet::new();
             for m in members {
                 if let Some(pattern) = m.as_str() {
-                    expand_workspace_member_pattern(crate_dir, pattern, &excludes, &mut member_dirs);
+                    expand_workspace_member_pattern(
+                        crate_dir,
+                        pattern,
+                        &excludes,
+                        &mut member_dirs,
+                    )?;
                 }
             }
             for member_dir in member_dirs {
+                let member_manifest = member_dir.join("Cargo.toml");
+                if member_manifest.is_file() {
+                    let canon_member_manifest = fs::canonicalize(&member_manifest)
+                        .unwrap_or_else(|_| lexical_normalize(&member_manifest));
+                    result
+                        .explicit_ws_member_manifests
+                        .insert(canon_member_manifest);
+                }
                 inspect_crate_manifest(
                     &member_dir,
                     project_root,
@@ -974,6 +832,8 @@ fn scan_project_static(project_root: &Path) -> Result<StaticScanResult, String> 
     let mut res = StaticScanResult {
         root_cargo_toml_sha256: "none".to_string(),
         member_cargo_tomls: BTreeMap::new(),
+        visited_manifests: BTreeSet::new(),
+        explicit_ws_member_manifests: BTreeSet::new(),
         crates: Vec::new(),
         path_deps: Vec::new(),
         git_deps: Vec::new(),
@@ -1029,6 +889,27 @@ fn is_path_dep_approved(
 pub fn generate_policy_lock(project_root: &Path) -> Result<PolicyLock, String> {
     let mut hash_buf = [0u8; FILE_HASH_BUF_SIZE];
     let scan = scan_project_static(project_root)?;
+
+    // Cross-check static workspace discovery against `cargo metadata --no-deps --offline`
+    // (does not execute build.rs or proc-macros) so policy.lock can never omit a member Cargo builds.
+    let cargo_manifests = cargo_metadata_workspace_manifests(project_root)?;
+    for cm in &cargo_manifests {
+        if !scan.visited_manifests.contains(cm) {
+            return Err(format!(
+                "cargo metadata discovered workspace member {} that static scan missed",
+                cm.display()
+            ));
+        }
+    }
+    for sm in &scan.explicit_ws_member_manifests {
+        if !cargo_manifests.contains(sm) {
+            return Err(format!(
+                "static scan included workspace member {} that cargo metadata did not recognize",
+                sm.display()
+            ));
+        }
+    }
+
     let manifests = ManifestHashes {
         cargo_toml_sha256: scan.root_cargo_toml_sha256,
         cargo_lock_sha256: sha256_file_or_none_with_buf(
@@ -1094,10 +975,12 @@ pub fn verify_policy(
     let mut violations = Vec::new();
     let mut hash_buf = [0u8; FILE_HASH_BUF_SIZE];
 
-    // 1. Always enforce .cargo/config.toml freeze (prevents rustc-wrapper/linker hijack)
+    // 1. Always enforce .cargo/config(.toml) and check rust-toolchain(.toml) BEFORE
+    //    any `cargo metadata` invocation (prevents rustc-wrapper/linker/toolchain hijack).
     let actual_cfg =
         sha256_first_existing_or_none(&cargo_config_candidates(project_root), &mut hash_buf)?;
-    if actual_cfg != policy.manifests.cargo_config_sha256 {
+    let cfg_trusted = actual_cfg == policy.manifests.cargo_config_sha256;
+    if !cfg_trusted {
         violations.push(GuardViolation {
             code: "CL001_CARGO_CONFIG_TAMPER".to_string(),
             message: format!(
@@ -1106,6 +989,12 @@ pub fn verify_policy(
             ),
         });
     }
+
+    let actual_tc = sha256_first_existing_or_none(
+        &rust_toolchain_candidates(project_root),
+        &mut hash_buf,
+    )?;
+    let tc_trusted = actual_tc == policy.manifests.rust_toolchain_sha256;
 
     // 2. Single-pass static scan of root + member manifests, deps, build.rs & proc-macros
     let scan = scan_project_static(project_root)?;
@@ -1135,11 +1024,7 @@ pub fn verify_policy(
             });
         }
 
-        let actual_tc = sha256_first_existing_or_none(
-            &rust_toolchain_candidates(project_root),
-            &mut hash_buf,
-        )?;
-        if actual_tc != policy.manifests.rust_toolchain_sha256 {
+        if !tc_trusted {
             violations.push(GuardViolation {
                 code: "CL002_MANIFEST_FROZEN".to_string(),
                 message: format!(
@@ -1265,6 +1150,66 @@ pub fn verify_policy(
                         message: format!(
                             "unapproved proc-macro crate {} detected — blocked before cargo starts",
                             c.key
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    // 4. Cross-check static workspace member discovery against `cargo metadata --no-deps --offline`
+    //    (only after `.cargo/config(.toml)` and `rust-toolchain(.toml)` verified clean).
+    //    Preserves any CL003-CL005 violations already detected on intentionally invalid manifests.
+    if cfg_trusted && tc_trusted {
+        match cargo_metadata_workspace_manifests(project_root) {
+            Ok(cargo_manifests) => {
+                let canon_root = fs::canonicalize(project_root).ok();
+                for cm in &cargo_manifests {
+                    if !scan.visited_manifests.contains(cm) {
+                        violations.push(GuardViolation {
+                            code: "CL002_MANIFEST_FROZEN".to_string(),
+                            message: format!(
+                                "cargo metadata discovered workspace member {} that static scan missed",
+                                cm.display()
+                            ),
+                        });
+                    } else if enforce_manifests {
+                        if let Some(cr) = &canon_root {
+                            if let Ok(rel) = cm.strip_prefix(cr) {
+                                let rel_str = path_to_slash_string(&lexical_normalize(rel));
+                                if rel_str != "Cargo.toml"
+                                    && !policy.manifests.member_cargo_tomls.contains_key(&rel_str)
+                                    && !scan.member_cargo_tomls.contains_key(&rel_str)
+                                {
+                                    violations.push(GuardViolation {
+                                        code: "CL002_MANIFEST_FROZEN".to_string(),
+                                        message: format!(
+                                            "unapproved workspace member manifest {rel_str} reported by cargo metadata"
+                                        ),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                for sm in &scan.explicit_ws_member_manifests {
+                    if !cargo_manifests.contains(sm) {
+                        violations.push(GuardViolation {
+                            code: "CL002_MANIFEST_FROZEN".to_string(),
+                            message: format!(
+                                "workspace member mismatch: static scan included {} but cargo metadata did not",
+                                sm.display()
+                            ),
+                        });
+                    }
+                }
+            }
+            Err(meta_err) => {
+                if violations.is_empty() {
+                    violations.push(GuardViolation {
+                        code: "CL002_MANIFEST_FROZEN".to_string(),
+                        message: format!(
+                            "cargo metadata workspace cross-check failed (fail-closed): {meta_err}"
                         ),
                     });
                 }
@@ -1456,8 +1401,69 @@ pub fn run_in_sandbox(
     program: &str,
     args: &[String],
 ) -> Result<Output, String> {
+    // Canonicalize all sandbox paths at entry so relative paths from library callers
+    // never fail inside `bwrap` (`Can't mkdir ./a: Read-only file system` / `Can't chdir`).
+    let canon_project_root = fs::canonicalize(&config.project_root).map_err(|e| {
+        format!(
+            "failed to canonicalize project_root {}: {e}",
+            config.project_root.display()
+        )
+    })?;
+
+    let mut canon_ro_dirs = Vec::with_capacity(config.ro_bind_dirs.len());
+    for ro_dir in &config.ro_bind_dirs {
+        if ro_dir.exists() {
+            let canon = fs::canonicalize(ro_dir).map_err(|e| {
+                format!("failed to canonicalize ro_bind_dir {}: {e}", ro_dir.display())
+            })?;
+            canon_ro_dirs.push(canon);
+        }
+    }
+
+    let mut canon_writable_dirs = Vec::with_capacity(config.writable_dirs.len());
+    for dir in &config.writable_dirs {
+        fs::create_dir_all(dir)
+            .map_err(|e| format!("failed to prepare writable dir {}: {e}", dir.display()))?;
+        let canon = fs::canonicalize(dir).map_err(|e| {
+            format!("failed to canonicalize writable dir {}: {e}", dir.display())
+        })?;
+        canon_writable_dirs.push(canon);
+    }
+
+    let canon_cache_dir = match &config.cache_dir {
+        Some(cache_dir) => {
+            fs::create_dir_all(cache_dir).map_err(|e| {
+                format!("failed to prepare cache dir {}: {e}", cache_dir.display())
+            })?;
+            Some(fs::canonicalize(cache_dir).map_err(|e| {
+                format!(
+                    "failed to canonicalize cache dir {}: {e}",
+                    cache_dir.display()
+                )
+            })?)
+        }
+        None => None,
+    };
+
+    // Build explicit allowlist environment (default-deny via `--clearenv`).
+    let mut env_map: BTreeMap<String, String> = BTreeMap::new();
+    for key in SANDBOX_ENV_ALLOWLIST {
+        if let Ok(val) = std::env::var(key) {
+            env_map.insert(key.to_string(), val);
+        }
+    }
+    for (k, v) in &config.env_overrides {
+        env_map.insert(k.clone(), v.clone());
+    }
+
     let mut cmd = Command::new("bwrap");
-    cmd.arg("--die-with-parent");
+    cmd.args([
+        "--die-with-parent",
+        "--new-session",
+        "--unshare-pid",
+        "--unshare-ipc",
+        "--unshare-uts",
+    ]);
     if !config.allow_network {
         cmd.arg("--unshare-net");
     }
@@ -1466,69 +1472,102 @@ pub fn run_in_sandbox(
     cmd.args(["--proc", "/proc"]);
     cmd.args(["--tmpfs", "/tmp"]);
 
-    // Mask sensitive user secret directories inside the sandbox
-    if let Ok(home) = std::env::var("HOME") {
-        let home_path = PathBuf::from(home);
-        for sensitive in [".ssh", ".aws", ".gnupg", ".copilot", ".config/gh"] {
-            let full = home_path.join(sensitive);
-            if full.exists() {
-                cmd.arg("--tmpfs").arg(&full);
+    // Default-deny `$HOME`: mask the ENTIRE home directory with an empty tmpfs, then
+    // selectively re-mount ONLY the read-only Rust/Cargo toolchain subdirectories
+    // (`~/.rustup`, `~/.cargo/{bin,registry,git}` — NEVER `~/.cargo/credentials*`,
+    // `~/.netrc`, `~/.git-credentials`, `~/.docker`, `~/.kube`, `~/.ssh`, etc.).
+    let mut masked_homes: BTreeSet<PathBuf> = BTreeSet::new();
+    if let Ok(host_home) = std::env::var("HOME") {
+        let p = PathBuf::from(&host_home);
+        if p.is_dir() {
+            let canon = fs::canonicalize(&p).unwrap_or(p);
+            masked_homes.insert(canon);
+        }
+    }
+    let effective_home = env_map.get("HOME").map(PathBuf::from).and_then(|p| {
+        if p.is_dir() {
+            Some(fs::canonicalize(&p).unwrap_or(p))
+        } else {
+            None
+        }
+    });
+    if let Some(eh) = &effective_home {
+        masked_homes.insert(eh.clone());
+    }
+    for home in &masked_homes {
+        cmd.arg("--tmpfs").arg(home);
+    }
+
+    if let Some(home_path) = &effective_home {
+        let rustup_home = env_map
+            .get("RUSTUP_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home_path.join(".rustup"));
+        if rustup_home.exists() {
+            let canon_rustup = fs::canonicalize(&rustup_home).unwrap_or(rustup_home.clone());
+            cmd.arg("--ro-bind").arg(&canon_rustup).arg(&rustup_home);
+        }
+
+        let cargo_home = env_map
+            .get("CARGO_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home_path.join(".cargo"));
+        for sub in ["bin", "registry", "git"] {
+            let sub_path = cargo_home.join(sub);
+            if sub_path.exists() {
+                let canon_sub = fs::canonicalize(&sub_path).unwrap_or(sub_path.clone());
+                cmd.arg("--ro-bind").arg(&canon_sub).arg(&sub_path);
+            }
+        }
+
+        // Defense-in-depth: if CARGO_HOME lives outside masked `$HOME`, explicitly hide
+        // Cargo registry credentials files there as well.
+        let canon_cargo = fs::canonicalize(&cargo_home).unwrap_or(cargo_home.clone());
+        if !masked_homes.iter().any(|h| canon_cargo.starts_with(h)) {
+            for cred in ["credentials", "credentials.toml"] {
+                let cred_path = canon_cargo.join(cred);
+                if cred_path.is_file() {
+                    cmd.args(["--ro-bind", "/dev/null"]).arg(&cred_path);
+                }
             }
         }
     }
 
-    // Explicitly re-mount project root and approved path-dep directories read-only
-    // so projects located under `/tmp` remain readable while the rest of host `/tmp` stays hidden.
-    if config.project_root.exists() {
-        cmd.arg("--ro-bind")
-            .arg(&config.project_root)
-            .arg(&config.project_root);
-    }
-    for ro_dir in &config.ro_bind_dirs {
-        if ro_dir.exists() {
-            cmd.arg("--ro-bind").arg(ro_dir).arg(ro_dir);
+    // If `program` itself is an explicit path inside a masked `$HOME`, bind just that binary RO.
+    let prog_path = Path::new(program);
+    if prog_path.is_absolute() && prog_path.exists() {
+        let canon_prog = fs::canonicalize(prog_path).unwrap_or_else(|_| prog_path.to_path_buf());
+        if masked_homes.iter().any(|h| canon_prog.starts_with(h)) {
+            cmd.arg("--ro-bind").arg(&canon_prog).arg(prog_path);
         }
     }
 
+    // Explicitly re-mount project root and approved path-dep directories read-only
+    // (works cleanly whether they reside under `$HOME` or `/tmp`).
+    cmd.arg("--ro-bind")
+        .arg(&canon_project_root)
+        .arg(&canon_project_root);
+    for ro_dir in &canon_ro_dirs {
+        cmd.arg("--ro-bind").arg(ro_dir).arg(ro_dir);
+    }
+
     // Bind explicitly approved writable directories (e.g. target/)
-    for dir in &config.writable_dirs {
-        fs::create_dir_all(dir)
-            .map_err(|e| format!("failed to prepare writable dir {}: {e}", dir.display()))?;
+    for dir in &canon_writable_dirs {
         cmd.arg("--bind").arg(dir).arg(dir);
     }
 
     // Bind optional user-level dep-caps cache directory read-write
-    if let Some(cache_dir) = &config.cache_dir {
-        fs::create_dir_all(cache_dir).map_err(|e| {
-            format!(
-                "failed to prepare cache dir {}: {e}",
-                cache_dir.display()
-            )
-        })?;
+    if let Some(cache_dir) = &canon_cache_dir {
         cmd.arg("--bind").arg(cache_dir).arg(cache_dir);
     }
 
-    // Strip common credential environment variables & agent sockets
-    for secret_env in [
-        "SSH_AUTH_SOCK",
-        "GPG_AGENT_INFO",
-        "AWS_ACCESS_KEY_ID",
-        "AWS_SECRET_ACCESS_KEY",
-        "AWS_SESSION_TOKEN",
-        "GITHUB_TOKEN",
-        "GH_TOKEN",
-        "OPENAI_API_KEY",
-        "ANTHROPIC_API_KEY",
-        "GEMINI_API_KEY",
-    ] {
-        cmd.arg("--unsetenv").arg(secret_env);
-    }
-
-    for (k, v) in &config.env_overrides {
+    // Clear all inherited environment variables, then re-populate ONLY the allowlist + overrides.
+    cmd.arg("--clearenv");
+    for (k, v) in &env_map {
         cmd.arg("--setenv").arg(k).arg(v);
     }
 
-    cmd.arg("--chdir").arg(&config.project_root);
+    cmd.arg("--chdir").arg(&canon_project_root);
     cmd.arg("--").arg(program);
     for a in args {
         cmd.arg(a);
@@ -1536,39 +1575,4 @@ pub fn run_in_sandbox(
 
     cmd.output()
         .map_err(|e| format!("failed to invoke bwrap sandbox for {program}: {e}"))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn pipelined_and_sequential_crate_source_hashes_match_bit_for_bit() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let body = "pub fn f(x: u32) -> u32 { x.wrapping_add(1) }\n".repeat(120);
-        for d in 0..4 {
-            let sub = dir.path().join(format!("src/m{d}"));
-            fs::create_dir_all(&sub).unwrap();
-            for i in 0..16 {
-                fs::write(sub.join(format!("f{i:02}.rs")), &body).unwrap();
-            }
-        }
-        let files = collect_crate_source_files(dir.path()).unwrap();
-        assert_eq!(files.len(), 64);
-        let seq = hash_crate_sources_sequential(&files).unwrap();
-        let pipe = hash_crate_sources_pipelined(&files).unwrap();
-        assert_eq!(seq, pipe);
-        assert_eq!(sha256_crate_sources(dir.path()).unwrap(), seq);
-    }
-
-    #[test]
-    fn glob_segment_matcher_handles_wildcards_and_classes() {
-        assert!(glob_match_segment("clarion-*", "clarion-guard"));
-        assert!(!glob_match_segment("clarion-*", "other-guard"));
-        assert!(glob_match_segment("crate_?", "crate_a"));
-        assert!(!glob_match_segment("crate_?", "crate_ab"));
-        assert!(glob_match_segment("m[0-9]", "m7"));
-        assert!(!glob_match_segment("m[0-9]", "ma"));
-        assert!(glob_match_segment("m[!0-9]", "ma"));
-    }
 }

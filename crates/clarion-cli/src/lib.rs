@@ -135,11 +135,35 @@ fn resolve_approved_path_dep_dirs(
     project_root: &Path,
     policy: &clarion_schema::PolicyLock,
 ) -> Vec<PathBuf> {
-    policy
-        .approved_path_deps
-        .values()
-        .filter_map(|rel| fs::canonicalize(project_root.join(rel)).ok())
-        .collect()
+    let mut ro_paths = Vec::new();
+    for rel in policy.approved_path_deps.values() {
+        let Ok(canon) = fs::canonicalize(project_root.join(rel)) else {
+            continue;
+        };
+        ro_paths.push(canon.clone());
+        // If an external path dependency inherits workspace fields (`version.workspace = true`,
+        // `edition.workspace = true`), Cargo walks ancestors for the enclosing `[workspace]`
+        // `Cargo.toml`. Bind ONLY that single manifest file read-only so `--tmpfs $HOME` does
+        // not hide it while keeping sibling directories isolated.
+        if !canon.starts_with(project_root) {
+            for ancestor in canon.ancestors().skip(1) {
+                let candidate = ancestor.join("Cargo.toml");
+                if candidate.is_file() {
+                    if let Ok(txt) = fs::read_to_string(&candidate) {
+                        if toml::from_str::<toml::Value>(&txt)
+                            .ok()
+                            .and_then(|v| v.get("workspace").cloned())
+                            .is_some()
+                        {
+                            ro_paths.push(candidate);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ro_paths
 }
 
 fn canonical_dir(dir: &Path) -> Result<PathBuf, String> {
@@ -293,9 +317,13 @@ fn invoke_driver_check(
         cmd.output()
             .map_err(|e| format!("failed to run cargo check: {e}"))?
     } else {
+        let mut sandbox_ro_dirs = ro_bind_dirs.to_vec();
+        if let Ok(canon_driver) = fs::canonicalize(&driver_bin) {
+            sandbox_ro_dirs.push(canon_driver);
+        }
         let cfg = SandboxConfig {
             project_root: project_root.to_path_buf(),
-            ro_bind_dirs: ro_bind_dirs.to_vec(),
+            ro_bind_dirs: sandbox_ro_dirs,
             writable_dirs: vec![target_root.clone()],
             allow_network: false,
             env_overrides,
