@@ -255,6 +255,8 @@ pub fn generate_policy_lock(project_root: &Path) -> Result<PolicyLock, String> {
         cargo_lock_sha256: sha256_file_or_none(&project_root.join("Cargo.lock"))?,
         cargo_config_sha256: sha256_file_or_none(&find_cargo_config(project_root))?,
         rust_toolchain_sha256: sha256_file_or_none(&find_rust_toolchain(project_root))?,
+        policy_toml_sha256: sha256_file_or_none(&project_root.join("clarion.policy.toml"))?,
+        member_cargo_tomls: BTreeMap::new(),
     };
 
     let scan = scan_project_static(project_root)?;
