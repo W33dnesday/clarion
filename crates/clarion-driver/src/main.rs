@@ -10,9 +10,9 @@ extern crate rustc_span;
 
 use clarion_caps::{CapLookup, load_caps_lock, lookup_callee_effects};
 use clarion_schema::{
-    CLARION_DOC_PREFIX, CapsLock, ClarionAttrPayload, Diagnostic, DropSite, Effect, FieldOverlay,
-    FunctionOverlay, LocksManifest, MacroAudit, OwnershipKind, PanicSite, ParamOverlay,
-    SemanticOverlay, Severity, SpanRange, StructOverlay,
+    CapsLock, Diagnostic, DropSite, Effect, FieldOverlay, FunctionOverlay, LocksManifest,
+    MacroAudit, OwnershipKind, PanicSite, ParamOverlay, SemanticOverlay, Severity, SpanRange,
+    StructOverlay, VerificationStatus,
 };
 use rustc_abi::ExternAbi;
 use rustc_attr_ir::AttributeKind;
@@ -145,6 +145,19 @@ struct ExternalDropSite {
     effects: Vec<Effect>,
 }
 
+/// Transitional: `clarion-marks` doc-attribute protocol, owned here until the driver switches to
+/// `clarion.policy.toml` (plan Task 4) and `clarion-marks` is retired (plan Task 5).
+const CLARION_DOC_PREFIX: &str = "__clarion_attr__:";
+
+#[derive(Debug, Default, serde::Deserialize)]
+struct ClarionAttrPayload {
+    kind: String,
+    #[serde(default)]
+    with: Vec<String>,
+    #[serde(default)]
+    lock: Option<String>,
+}
+
 #[derive(Debug, Default)]
 struct ParsedClarionAttrs {
     is_guarded: bool,
@@ -182,7 +195,12 @@ fn body_contains_unsafe_block(tcx: TyCtxt<'_>, ldid: LocalDefId) -> bool {
 impl Callbacks for ClarionCallbacks {
     fn after_analysis<'tcx>(&mut self, _compiler: &Compiler, tcx: TyCtxt<'tcx>) -> Compilation {
         let crate_name = tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE).to_string();
-        let mut overlay = SemanticOverlay::new(crate_name.clone());
+        let crate_type = tcx
+            .crate_types()
+            .first()
+            .map(|t| t.to_string())
+            .unwrap_or_else(|| "lib".to_string());
+        let mut overlay = SemanticOverlay::new(crate_name.clone(), crate_type);
 
         let caps: CapsLock =
             load_caps_lock(&self.project_root.join("clarion.caps.lock")).unwrap_or_default();
@@ -314,6 +332,8 @@ impl Callbacks for ClarionCallbacks {
                                 kind: kind.to_string(),
                                 detail: detail.to_string(),
                                 from_macro,
+                                verification: VerificationStatus::Potential,
+                                range_hint: None,
                             });
                         }
                     }
@@ -377,6 +397,8 @@ impl Callbacks for ClarionCallbacks {
                                                         from_macro: extract_outermost_macro_name(
                                                             term_span,
                                                         ),
+                                                        verification: VerificationStatus::Potential,
+                                                        range_hint: None,
                                                     });
                                                 }
                                             }
@@ -527,6 +549,8 @@ impl Callbacks for ClarionCallbacks {
                     macro_name: macro_name.clone(),
                     expanded_effects: dangerous.clone(),
                     detail: detail.clone(),
+                    expanded_lines: 0,
+                    triggered_callees: Vec::new(),
                 };
                 file_macro_audits
                     .entry(sr.file.clone())
@@ -805,13 +829,12 @@ impl Callbacks for ClarionCallbacks {
                 def_path,
                 name,
                 span: sr,
-                is_guarded: attrs.is_guarded,
-                is_verified_core: attrs.is_verified_core,
                 lock_id: attrs.lock_id,
                 canonical_hir_sha256: canonical_hash,
                 signature_preview: sig_preview,
-                declared_effects: attrs.declared_effects,
                 inferred_effects: inferred,
+                policy_violation: effect_mismatch,
+                cap_overrides_used: Vec::new(),
                 effect_mismatch,
                 params,
                 panic_sites: panics,

@@ -299,6 +299,7 @@ fn invoke_driver_check(
             writable_dirs: vec![target_root.clone()],
             allow_network: false,
             env_overrides,
+            cache_dir: None,
         };
         run_in_sandbox(&cfg, &cargo_bin, &cargo_args)?
     };
@@ -310,7 +311,7 @@ fn invoke_driver_check(
         serde_json::from_str(&txt)
             .map_err(|e| format!("failed to parse {}: {e}", overlay_path.display()))?
     } else {
-        SemanticOverlay::new("unknown")
+        SemanticOverlay::new("unknown", "unknown")
     };
 
     Ok((output.status.success(), overlay, stderr))
@@ -353,10 +354,10 @@ fn cmd_policy_init(dir: &Path, skip_locks_scan: bool) -> Result<i32, String> {
                     for func in &file_ov.functions {
                         if let Some(lock_id) = &func.lock_id {
                             let declared = func
-                                .declared_effects
-                                .as_ref()
-                                .map(|es| es.iter().map(Effect::display_name).collect())
-                                .unwrap_or_default();
+                                .inferred_effects
+                                .iter()
+                                .map(Effect::display_name)
+                                .collect();
                             locks.locks.insert(
                                 lock_id.clone(),
                                 ContractLockEntry {
